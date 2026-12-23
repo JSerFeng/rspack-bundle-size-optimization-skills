@@ -1,4 +1,4 @@
 interface:
   display_name: "Rspack 包体积优化"
-  short_description: "基于生产构建实测证据的 Rspack 包体积分析与缩减"
-  default_prompt: "使用 $rspack-bundle-optimization 完整检查所有适用的优化类别，按项目需要编写工具，应用经测量有效的优化，验证最终生产构建，并用通俗语言报告结果。"
+  short_description: "分析 Rspack 包体积，用已知页面场景比较分包与 Tree Shaking 收益"
+  default_prompt: "使用 $rspack-bundle-optimization 优化这个页面，检查所有适用的优化类别，复用已知加载场景筛选候选，验证入选方案并说明收益和代价。"

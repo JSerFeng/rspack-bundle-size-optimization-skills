@@ -1,0 +1,85 @@
+# 用 Rsdoctor 比较已知页面场景
+
+## 启动条件
+
+在应用目录运行。下文的 `skill` 指本 Skill 的绝对路径，`tool="$skill/scripts/optimize.cjs"`。使用 Node 22.13+ 和本 Skill 的脚本依赖。先检查构建命令及 pre/post 脚本，避免上传、发布、清理或改写业务文件。工具重定向编译输出，无法隔离其他脚本或插件的副作用。
+
+快速搜索依赖带 `experiments.RsdoctorPlugin({ onOptimizationTrial })` 的 Rspack JS 层和匹配的原生 binding。不要只按版本号判断支持。使用生产构建，会话会自动关闭持久化缓存与增量建图，并自动挂载本 Skill 的 `BundleEvidencePlugin`（实验构建中避免重复配置它）。多编译器用 `--compiler client` 明确选中一个浏览器编译器。若使用本地或非默认 `@rspack/core`，传 `--core /abs/path/to/rspack/dist/index.js` 即可同时接管构建进程内的 CJS 与 ESM 导入。若 `package.json` 的 `build` 脚本写死了 `NODE_OPTIONS=...`（会覆盖工具注入的钩子），改在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
+
+## 选择一种输入启动一次
+
+已有确定的场景时，可用 group 名、唯一 import 请求或稳定键。入口可在数组中或单独用 `--entry` 指定。列表很长或包含逗号时改用 `--groupFile` 传入 JSON 字符串数组。以下命令中的应用名、阈值和选择器都要替换成当前项目的值。
+
+```sh
+tool="$skill/scripts/optimize.cjs"
+node "$tool" start --entry main --groups './alpha,./beta' --route / --ready '#ready'
+```
+
+默认从项目推断包管理器并执行 build 脚本。需要自定义命令时在最后追加 `-- pnpm run build:prod`。命令与构建日志会保存在本地，避免在参数中放密钥。
+
+若已有 `query.cjs index` 生成的索引，可以直接用该索引中的 group ID 或名称启动。不要传原始构建库。先核对版本、入口、场景和就绪点。`chunks --loaded` 只说明可能加载，多个 group 可能共用相同文件。工具通过项目目录、compiler、名称和 import origins 对应新图，不沿用旧 chunk ID。这些检查不能证明两次构建的输入完全一致。
+
+```sh
+node "$skill/scripts/query.cjs" status --db "$index"
+node "$skill/scripts/query.cjs" chunks --db "$index"
+node "$tool" start --db "$index" --groups "$knownGroupIds" --ready "$ready"
+```
+
+保存响应里的 `session`。生产构建在执行常规 chunk 优化前暂停。Rsdoctor 在独立的 PluginDriver 中计算基线。十分钟无操作后原构建继续，不能再添加新实验。只使用本次任务创建的私有目录。源码、配置、依赖、插件或环境变化后重新开始，工具只检查部分本地文件的大小和修改时间。
+
+## 导出当前分包配置
+
+在原项目目录运行。默认导出本次构建的基线，指定 `--id` 后导出该候选继承并修改后的配置。可以在 `close` 之后使用，无需再次编译。旧会话如果没有配置快照，需要重新 `start` 才能导出。
+
+```sh
+node "$tool" export-config --session "$session"
+node "$tool" export-config --session "$session" --id "$candidate" --out splitChunks.json
+node "$tool" export-config --session "$session" --id "$candidate" --out splitChunks.cjs
+```
+
+默认 JSON 提供 `id`、`compiler` 和 `splitChunks`。快照取自编译器补齐默认值后的 JS 配置，保留原有 cacheGroups、禁用项和显式的组内阈值。候选只覆盖当前接口支持的全局 `minSize`，组内缺省值由 Rspack 处理。标纯假设单独看 `show` 的 `settings.pure`。
+
+JSON 用 `$type` 标记正则、函数、非有限数值和 undefined。函数源码仅用于阅读，导出文件可能含项目代码，请保留在私有目录。`--out` 只创建新文件，扩展名为 `.cjs` 时默认生成 CommonJS。也可用 `--format json` 或 `--format cjs` 指定格式，不传 `--out` 时写到标准输出。
+
+要把 CJS 用于独立构建，在项目配置已具备原回调时调用导出的函数。它按原位置复用回调及其闭包，缺少回调时会报错。
+
+```js
+const applySplitChunks = require('./splitChunks.cjs');
+config.optimization.splitChunks = applySplitChunks(config.optimization.splitChunks);
+```
+
+## 串行搜索和复用
+
+```sh
+node "$tool" search --session "$session" --sizes 10000,20000,30000
+node "$tool" show --session "$session" --id "$candidate"
+node "$tool" replay --session "$session" --id "$candidate" --entry main --groups './alpha'
+```
+
+`search` 返回每个候选的 ID、配置、耗时、相对基线的 `delta` 和相对父配置的 `vsParent`，差值均为候选减对照。基线 ID 是 `base`。`show` 查看具体模块和重复来源。`replay` 只在保存的图上换场景计分，也可传 `--db "$index" --groups "$otherGroupIds"`。不访问页面、不生成逐候选的产物或索引。
+
+用 `module`、`refs`、`chain` 和 `source` 逐层检查导入者与初始化逻辑。下方的 `treeId` 是第一条命令返回的 ID。模块 ID 必须唯一匹配同一资源和 identifier。没有索引时可用 `--pure src/panel.js` 指定相对 compiler context 的精确路径。它只是假设实验，显式包元数据或规则可能使真实结果不同。
+
+```sh
+node "$tool" fork --session "$session" --db "$index" --pureModule "$moduleId"
+node "$tool" search --session "$session" --from "$treeId" --sizes 10000,20000
+node "$tool" fork --session "$session" --from "$treeId" --minSize 15000
+```
+
+`--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试阈值可复用分包前快照，切换到另一组可能需要重建。单列 `timingsMs` 的图恢复、依赖优化、建图、chunk 优化和数据提取，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
+
+独立驱动执行 EnsureChunkConditions、按配置启用的 MergeDuplicateChunks、SplitChunks 和按配置启用的 RemoveEmptyChunks。其他优化器可能改变最终图。当前只支持数值型全局 minSize 和明确的标纯假设。不能用试验图声称已经实测 concat、压缩或网络传输。
+
+## 结束或验证
+
+没有胜出候选时运行 `node "$tool" close --session "$session"`，让基线完成，返回 `bundle.index`，不启动浏览器。有候选时直接执行下列命令。
+
+```sh
+node "$tool" verify --session "$session" --id "$candidate"
+```
+
+工具让原构建完成，再独立构建一次入选配置。用 `graphError.before`、`graphError.after` 分别检查两张实验图与对应真实构建同阶段的计分差异。差值非零先查原因，零值也只说明这些汇总指标相同。用本 Skill 的 `query.cjs` 查询 `bundle.before.index` 和 `bundle.after.index`。两者都只含构建数据。需要 coverage 或 FCP/LCP 时按[采集说明](data-capture.md)分开实测并匹配各自的构建。
+
+默认在项目中解析 Playwright 并用隔离的本地 Chrome 分别加载两套产物，拦截外网。提供能代表业务就绪的 `--ready`。离线壳页面、network idle 均不足以证明登录后的业务可用。需要真实环境时，使用与这两份最终产物严格对应的 `--baseRequests` 和 `--requests`，均为去掉凭据和查询参数的 JSON 数组，如 `[["/assets/a.js",200]]`。已获授权且已打开的候选标签页也可用 `--cdp` 与 `--url` 替代第二份文件，Resource Timing 仅提供部分证据。不要改变浏览器设置。核对文件哈希、登录态、就绪点和首次受影响交互。
+
+核对失败请求、页面错误、无法匹配或解释的资源、遗漏与新增文件。测量只累计匹配到的 JS/CSS 文件，每个文件只计一次，gzip 和 Brotli 都在本地逐文件按级别 6 计算。外部记录中的失败状态需另外核查。结果不能直接代表 CDN 传输量或页面耗时。若存在回退或行为风险，保留基线。会话可能包含路径、源码映射、构建日志和产物，保持私有。

@@ -1,0 +1,303 @@
+// Loaded only inside the chosen build process. No runtime code is emitted.
+const fs = require('node:fs');
+const Module = require('node:module');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { web, uniq } = require('./graph.cjs');
+const { publish, next } = require('./channel.cjs');
+const { snapshotSplitChunks } = require('./split-config.cjs');
+const plugin = 'RspackPageExperiment';
+
+function isolateCompilerOptions(options, newOutputPath) {
+  const oldOutputPath = options.output?.path ? path.resolve(options.output.path) : process.cwd();
+  options.output.path = newOutputPath;
+  // Isolate persistent cache and incremental passes so trial sessions neither
+  // corrupt workspace caches nor fail non-incremental Rsdoctor trial checks.
+  if (options.cache && typeof options.cache === 'object') options.cache = false;
+  if (options.experiments) {
+    if (options.experiments.incremental) options.experiments.incremental = false;
+    if (options.experiments.cache && typeof options.experiments.cache === 'object') {
+      options.experiments.cache = false;
+    }
+  }
+  for (const p of options.plugins || []) {
+    const name = p?.constructor?.name;
+    if (name === 'RegionWebpackPlugin' && p.options && typeof p.options === 'object') {
+      const oldBase = path.resolve(p.options.dest || oldOutputPath);
+      const oldGetFiles = p.options.getOutputFiles;
+      const regionRoot = path.join(newOutputPath, '__region__');
+      p.options = {
+        ...p.options,
+        dest: newOutputPath,
+        output: (region) => path.join(regionRoot, String(region)),
+        ...(typeof oldGetFiles === 'function'
+          ? {
+              getOutputFiles(stats) {
+                const files = oldGetFiles.call(this, stats);
+                return Array.isArray(files)
+                  ? files.map((f) => path.relative(newOutputPath, path.resolve(oldBase, f)))
+                  : files;
+              },
+            }
+          : {}),
+      };
+    } else if (name === 'BundleStatsPlugin' && p.options && typeof p.options === 'object') {
+      const statsRoot = path.join(newOutputPath, '__stats__');
+      p.options = {
+        ...p.options,
+        ...(p.options.outputFile
+          ? { outputFile: path.join(statsRoot, path.basename(p.options.outputFile)) }
+          : {}),
+        ...(p.options.finalOutputFile
+          ? { finalOutputFile: path.join(statsRoot, path.basename(p.options.finalOutputFile)) }
+          : {}),
+      };
+    }
+  }
+}
+
+function capture(compiler, options, job) {
+  const { minSize, pure } = job.settings;
+  const matched = new Set();
+  if (options.mode !== 'production') throw Error('Only production builds are comparable');
+  if (minSize != null) {
+    if (!options.optimization.splitChunks) throw Error('splitChunks is disabled');
+    options.optimization.splitChunks.minSize = minSize;
+  }
+  if (pure.length) {
+    if (!options.optimization.sideEffects) throw Error('Side effects optimization is disabled');
+    const paths = new Set(pure.map((f) => path.resolve(options.context, f)));
+    options.module.rules.push({
+      test: (r) => {
+        if (!paths.has(r)) return false;
+        matched.add(r);
+        return true;
+      },
+      sideEffects: false,
+    });
+  }
+  const output = path.join(job.dir, 'dist');
+  isolateCompilerOptions(options, output);
+  if (options.plugins?.some((p) => p?.constructor?.name === 'BundleEvidencePlugin'))
+    throw Error('Disable the existing BundleEvidencePlugin for this build. The session installs it.');
+  const { BundleEvidencePlugin } = require('../../capture-plugin.cjs');
+  new BundleEvidencePlugin({ directory: path.join(job.dir, 'evidence') }).apply(compiler);
+  const graphs = new WeakMap();
+  const trials = new WeakMap();
+  if (job.replay) {
+    const Native = compiler.webpack.experiments.RsdoctorPlugin;
+    new Native({
+      moduleGraphFeatures: false,
+      chunkGraphFeatures: false,
+      onOptimizationTrial(compilation, timings) {
+        return trials.get(compilation)(timings);
+      },
+    }).apply(compiler);
+  }
+  compiler.hooks.thisCompilation.tap(plugin, (compilation) => {
+    const cg = compilation.chunkGraph,
+      mg = compilation.moduleGraph;
+    // Snapshot splitChunks state before child compilers mutate parent optimization in place.
+    const split = options.optimization.splitChunks;
+    if (job.replay) {
+      publish(path.join(job.dir, 'splitChunks.json'), {
+        compiler: compiler.name ?? options.name ?? null,
+        splitChunks: snapshotSplitChunks(split),
+      });
+    }
+    const typed = [
+      split?.minSize,
+      split?.minRemainingSize,
+      split?.fallbackCacheGroup?.minSize,
+      ...Object.values(split?.cacheGroups || {}).flatMap((g) => [
+        g?.minSize,
+        g?.minRemainingSize,
+      ]),
+    ].some((v) => v != null && typeof v !== 'number');
+    const canSplit = !!split && !typed && typeof split.minSize === 'number';
+    const baseMinSize = typeof split?.minSize === 'number' ? split.minSize : null;
+    const canShake = !!options.optimization.sideEffects;
+    let request = job.replay ? { id: 'base', settings: job.settings } : null;
+    const label = (m) => path.relative(options.context, m.nameForCondition() || m.identifier());
+    function snapshot() {
+      const modules = [],
+        moduleIds = new Map(),
+        chunkIds = new Map(),
+        chunks = [];
+      const runtime = uniq([...compilation.chunks].flatMap((c) => [...c.runtime]));
+      for (const chunk of compilation.chunks) {
+        chunkIds.set(chunk, chunks.length);
+        const members = [];
+        for (const m of cg.getChunkModulesIterable(chunk)) {
+          const id = m.identifier();
+          if (!moduleIds.has(id)) {
+            const file = label(m);
+            const data = { file, size: m.size() };
+            if (request?.id === 'base') data.identifier = id;
+            if (m.type.startsWith('javascript') && /\.[cm]?[jt]sx?$/.test(file)) {
+              const usage = mg.getUsedExports(m, runtime);
+              if (Array.isArray(usage) && !usage.length && mg.getProvidedExports(m)?.length) {
+                data.noNamedUse = true;
+                data.importers = uniq(
+                  mg
+                    .getIncomingConnections(m)
+                    .map((c) => c.originModule)
+                    .filter(Boolean)
+                    .map(label),
+                ).slice(0, 4);
+              }
+            }
+            moduleIds.set(id, modules.length);
+            modules.push(data);
+          }
+          members.push(moduleIds.get(id));
+        }
+        chunks.push(members);
+      }
+      return { chunks, modules, chunkIds };
+    }
+    function collect({ chunks, modules, chunkIds }, emitted) {
+      const groups = compilation.chunkGroups.map((g) => ({
+        name: g.name ?? null,
+        initial: g.isInitial(),
+        origins: g.origins.map((o) => [
+          o.module ? label(o.module) : null,
+          o.request ?? null,
+          o.loc ?? null,
+        ]),
+        chunks: g.chunks.map((c) => {
+          if (!chunkIds.has(c)) throw Error('Chunk set changed after optimizeTree');
+          return chunkIds.get(c);
+        }),
+        files: emitted ? uniq(g.getFiles().filter((f) => web(f) && compilation.getAsset(f))) : [],
+      }));
+      const inputs = [];
+      if (emitted || request?.id === 'base')
+        for (const file of compilation.fileDependencies) {
+          if (
+            !path.isAbsolute(file) ||
+            file.includes(path.sep + 'node_modules' + path.sep) ||
+            file.startsWith(output + path.sep)
+          )
+            continue;
+          const stat = fs.statSync(file, { throwIfNoEntry: false });
+          if (stat?.isFile()) inputs.push([file, stat.size, stat.mtimeMs]);
+        }
+      return {
+        context: fs.realpathSync(options.context),
+        compiler: compiler.name ?? options.name ?? null,
+        canSplit,
+        canShake,
+        inputs,
+        groups,
+        chunks,
+        modules,
+        minSize: baseMinSize,
+      };
+    }
+    let final;
+    trials.set(compilation, async (timings) => {
+      if (compilation.errors.length)
+        throw Error('Failed graph trial: ' + compilation.errors[0].message);
+      const start = performance.now();
+      const graph = collect(snapshot(), false);
+      graph.timingsMs = { ...timings, extract: performance.now() - start };
+      publish(path.join(job.dir, request.id + '.json'), graph);
+      request = await next(job.dir);
+      if (!request) return undefined;
+      return {
+        minSize: request.settings.minSize,
+        pure: request.settings.pure.map((file) => path.resolve(options.context, file)),
+      };
+    });
+    compilation.hooks.optimizeTree.tap(plugin, () => {
+      if (request) throw Error('Build the Rsdoctor optimization binding before using this skill');
+      final = snapshot();
+    });
+    compilation.hooks.afterSeal.tap(plugin, () => {
+      graphs.set(compilation, collect(final, true));
+    });
+  });
+  compiler.hooks.done.tap(plugin, (stats) => {
+    if (stats.hasErrors()) return;
+    for (const file of pure) {
+      if (!matched.has(path.resolve(options.context, file)))
+        throw Error('Pure override did not match a module: ' + file);
+    }
+    const graph = graphs.get(stats.compilation);
+    if (!graph) throw Error('Missing graph');
+    fs.writeFileSync(path.join(job.dir, 'graph.json'), JSON.stringify(graph), { flag: 'wx' });
+  });
+}
+
+function resolveProjectCore(project, coreSpec) {
+  const rootReq = Module.createRequire(path.join(project, 'package.json'));
+  if (coreSpec && coreSpec !== '@rspack/core') {
+    const entry = rootReq.resolve(coreSpec);
+    let dir = path.dirname(entry);
+    let pkg = null;
+    for (let i = 0; i < 4; i++) {
+      const candidate = path.join(dir, 'package.json');
+      if (fs.existsSync(candidate)) {
+        try {
+          if (JSON.parse(fs.readFileSync(candidate, 'utf8')).name === '@rspack/core') {
+            pkg = candidate;
+            break;
+          }
+        } catch {}
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    const origResolve = Module._resolveFilename;
+    Module._resolveFilename = function (request, parent, isMain, options) {
+      if (request === '@rspack/core') return entry;
+      if (pkg && request === '@rspack/core/package.json') return pkg;
+      return origResolve.call(this, request, parent, isMain, options);
+    };
+    if (typeof Module.register === 'function') {
+      Module.register(pathToFileURL(path.join(__dirname, 'core-loader.mjs')).href, {
+        parentURL: pathToFileURL(__filename).href,
+        data: {
+          coreUrl: pathToFileURL(entry).href,
+          pkgUrl: pkg ? pathToFileURL(pkg).href : null,
+        },
+      });
+    }
+    return rootReq(entry);
+  }
+  try {
+    return rootReq('@rspack/core');
+  } catch (err) {
+    for (const host of ['@rsbuild/core', '@edenx/app-tools', '@modern-js/app-tools', '@rspack/cli']) {
+      try {
+        const hostPkg = rootReq.resolve(host + '/package.json');
+        const hostReq = Module.createRequire(hostPkg);
+        try {
+          return hostReq('@rspack/core');
+        } catch {
+          const rsbuildPkg = hostReq.resolve('@rsbuild/core/package.json');
+          return Module.createRequire(rsbuildPkg)('@rspack/core');
+        }
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+function attach() {
+  const job = JSON.parse(fs.readFileSync(process.env.RSPACK_PAGE_JOB, 'utf8'));
+  const core = resolveProjectCore(job.project, job.core);
+  const proto = core.RspackOptionsApply.prototype;
+  const original = proto.process;
+  proto.process = function (options, compiler) {
+    if (job.compiler == null || job.compiler === options.name) {
+      capture(compiler, options, job);
+    } else {
+      isolateCompilerOptions(options, fs.mkdtempSync(path.join(job.dir, 'other-')));
+    }
+    return original.call(this, options, compiler);
+  };
+}
+if (process.env.RSPACK_PAGE_JOB && require('node:worker_threads').isMainThread) attach();
