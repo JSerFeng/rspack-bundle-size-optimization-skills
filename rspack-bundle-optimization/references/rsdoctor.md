@@ -86,6 +86,8 @@ rsdoctor optimize verify --session "$session" --id "$candidate"
 
 工具让原构建完成，再独立构建一次入选配置。用 `graphError.before`、`graphError.after` 分别检查两张实验图与对应真实构建同阶段的计分差异。差值非零先查原因，零值也只说明这些汇总指标相同。用本 Skill 的 `query.cjs` 查询 `bundle.before.index` 和 `bundle.after.index`。两者都只含构建数据。需要 coverage 或 FCP/LCP 时按[采集说明](data-capture.md)分开实测并匹配各自的构建。
 
-默认在项目中解析 Playwright 并用隔离的本地 Chrome 分别加载两套产物，拦截外网。提供能代表业务就绪的 `--ready`。离线壳页面、network idle 均不足以证明登录后的业务可用。需要真实环境时，使用与这两份最终产物严格对应的 `--baseRequests` 和 `--requests`，均为去掉凭据和查询参数的 JSON 数组，如 `[["/assets/a.js",200]]`。已获授权且已打开的候选标签页也可用 `--cdp` 与 `--url` 替代第二份文件，Resource Timing 仅提供部分证据。不要改变浏览器设置。核对文件哈希、登录态、就绪点和首次受影响交互。
+默认在项目中解析 Playwright 并用隔离的本地 Chrome 分别加载两套产物，拦截外网。对于 `--route /chat` 这样的无扩展名页面路径，先找对应文件或目录下的 `index.html`，找不到时用产物根目录的 `index.html`，浏览器地址保留原路由。缺失的脚本、样式和接口请求不会回退到页面 HTML。
+
+提供能代表业务就绪的 `--ready`。离线壳页面、network idle 均不足以证明登录后的业务可用。需要真实环境时，使用与这两份最终产物严格对应的 `--baseRequests` 和 `--requests`，均为去掉凭据和查询参数的 JSON 数组，如 `[["/assets/a.js",200]]`。已获授权且已打开的候选标签页也可用 `--cdp` 与 `--url` 替代第二份文件，Resource Timing 仅提供部分证据。不要改变浏览器设置。核对文件哈希、登录态、就绪点和首次受影响交互。
 
 核对失败请求、页面错误、无法匹配或解释的资源、遗漏与新增文件。测量只累计匹配到的 JS/CSS 文件，每个文件只计一次，gzip 和 Brotli 都在本地逐文件按级别 6 计算。外部记录中的失败状态需另外核查。结果不能直接代表 CDN 传输量或页面耗时。若存在回退或行为风险，保留基线。会话可能包含路径、源码映射、构建日志和产物，保持私有。

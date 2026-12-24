@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
+const { resolvePreviewFile } = require('../lib/rsdoctor/browser.cjs');
 const { knownGroups, project, score } = require('../lib/rsdoctor/graph.cjs');
 
 const optimizeArgs = [require.resolve('../bin/rsdoctor'), 'optimize'];
@@ -68,6 +69,38 @@ test('rsdoctor rejects unknown commands before opening a session', () => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Unknown command|Expected start|Unexpected argument/);
   }
+});
+
+test('local preview falls back to the SPA shell only for extensionless page routes', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rspack-preview-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const shell = path.join(root, 'index.html');
+  fs.writeFileSync(shell, '<main>SPA</main>');
+  assert.equal(resolvePreviewFile(root, 'chat', true), shell);
+  assert.equal(resolvePreviewFile(root, 'chat/42/', true), shell);
+  assert.equal(resolvePreviewFile(root, 'chat', false), undefined);
+  assert.equal(resolvePreviewFile(root, 'missing.js', false), undefined);
+  assert.equal(resolvePreviewFile(root, 'missing.css', false), undefined);
+  assert.equal(resolvePreviewFile(root, 'missing.html', true), undefined);
+  assert.equal(resolvePreviewFile(root, '../outside', true), undefined);
+
+  fs.mkdirSync(path.join(root, 'chat'));
+  const index = path.join(root, 'chat/index.html');
+  fs.writeFileSync(index, '<main>Chat</main>');
+  assert.equal(resolvePreviewFile(root, 'chat', true), index);
+  assert.equal(resolvePreviewFile(root, 'chat/index.html', true), index);
+});
+
+test('local preview rejects a linked page or SPA shell outside dist', { skip: process.platform === 'win32' }, (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rspack-preview-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, 'dist');
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(dir, 'outside.html'), 'outside');
+  fs.symlinkSync('../outside.html', path.join(root, 'index.html'));
+  assert.equal(resolvePreviewFile(root, 'chat', true), undefined);
+  fs.symlinkSync('../outside.html', path.join(root, 'chat'));
+  assert.equal(resolvePreviewFile(root, 'chat', true), undefined);
 });
 
 test('no implicit page capture or build with unknown demand', () => {
