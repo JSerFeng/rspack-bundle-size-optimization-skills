@@ -5,6 +5,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { web, uniq } = require('./graph.cjs');
 const { publish, next } = require('./channel.cjs');
+const { applyTrials } = require('./trials.cjs');
 const { snapshotSplitChunks } = require('./split-config.cjs');
 const plugin = 'RspackPageExperiment';
 
@@ -13,6 +14,7 @@ function isolateCompilerOptions(options, newOutputPath) {
   options.output.path = newOutputPath;
   // Isolate persistent cache and incremental passes so trial sessions neither
   // corrupt workspace caches nor fail non-incremental Rsdoctor trial checks.
+  options.incremental = false;
   if (options.cache && typeof options.cache === 'object') options.cache = false;
   if (options.experiments) {
     if (options.experiments.incremental) options.experiments.incremental = false;
@@ -85,14 +87,7 @@ function capture(compiler, options, job) {
   const graphs = new WeakMap();
   const trials = new WeakMap();
   if (job.replay) {
-    const Native = compiler.webpack.experiments.RsdoctorPlugin;
-    new Native({
-      moduleGraphFeatures: false,
-      chunkGraphFeatures: false,
-      onOptimizationTrial(compilation, timings) {
-        return trials.get(compilation)(timings);
-      },
-    }).apply(compiler);
+    applyTrials(compiler, (compilation, timings) => trials.get(compilation)(timings));
   }
   compiler.hooks.thisCompilation.tap(plugin, (compilation) => {
     const cg = compilation.chunkGraph,
@@ -211,7 +206,7 @@ function capture(compiler, options, job) {
       };
     });
     compilation.hooks.optimizeTree.tap(plugin, () => {
-      if (request) throw Error('Build the Rsdoctor optimization binding before using this skill');
+      if (request) throw Error('This Rspack binding does not support Rsdoctor trials');
       final = snapshot();
     });
     compilation.hooks.afterSeal.tap(plugin, () => {

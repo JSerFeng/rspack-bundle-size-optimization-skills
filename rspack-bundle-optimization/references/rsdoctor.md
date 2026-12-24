@@ -11,7 +11,7 @@ rsdoctor optimize --help
 
 若 shell 不保留环境变量，可将下文的 `rsdoctor` 替换为 `node "$skill/scripts/bin/rsdoctor"`。先检查构建命令及 pre/post 脚本，避免上传、发布、清理或改写业务文件。工具重定向编译输出，无法隔离其他脚本或插件的副作用。
 
-快速搜索依赖带 `experiments.RsdoctorPlugin({ onOptimizationTrial })` 的 Rspack JS 层和匹配的原生 binding。不要只按版本号判断支持。使用生产构建，会话会自动关闭持久化缓存与增量建图，并自动挂载本 Skill 的 `BundleEvidencePlugin`（实验构建中避免重复配置它）。多编译器用 `--compiler client` 明确选中一个浏览器编译器。若使用本地或非默认 `@rspack/core`，传 `--core /abs/path/to/rspack/dist/index.js` 即可同时接管构建进程内的 CJS 与 ESM 导入。若 `package.json` 的 `build` 脚本写死了 `NODE_OPTIONS=...`（会覆盖工具注入的钩子），改在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
+快速搜索依赖包含 [Rspack #18123](https://github.com/web-infra-dev/rspack/pull/18123) 的标准 Node binding。Skill 用已有的 `experiments.createNativePlugin` 注册独立的 `rspack:rsdoctor/optimization`，原有 `RsdoctorPlugin` 的选项和报告 hooks 保持不变。旧 binding 报 `Expected plugin installed 'rspack:rsdoctor/optimization'` 时，回到常规审计。使用生产构建，会话会自动关闭持久化缓存与增量编译，并自动挂载本 Skill 的 `BundleEvidencePlugin`（实验构建中避免重复配置它）。多编译器用 `--compiler client` 明确选中一个浏览器编译器。若使用本地或非默认 `@rspack/core`，传 `--core /abs/path/to/rspack/dist/index.js` 即可同时接管构建进程内的 CJS 与 ESM 导入。若 `package.json` 的 `build` 脚本写死了 `NODE_OPTIONS=...`（会覆盖工具注入的钩子），改在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
 
 ## 选择一种输入启动一次
 
@@ -91,3 +91,31 @@ rsdoctor optimize verify --session "$session" --id "$candidate"
 提供能代表业务就绪的 `--ready`。离线壳页面、network idle 均不足以证明登录后的业务可用。需要真实环境时，使用与这两份最终产物严格对应的 `--baseRequests` 和 `--requests`，均为去掉凭据和查询参数的 JSON 数组，如 `[["/assets/a.js",200]]`。已获授权且已打开的候选标签页也可用 `--cdp` 与 `--url` 替代第二份文件，Resource Timing 仅提供部分证据。不要改变浏览器设置。核对文件哈希、登录态、就绪点和首次受影响交互。
 
 核对失败请求、页面错误、无法匹配或解释的资源、遗漏与新增文件。测量只累计匹配到的 JS/CSS 文件，每个文件只计一次，gzip 和 Brotli 都在本地逐文件按级别 6 计算。外部记录中的失败状态需另外核查。结果不能直接代表 CDN 传输量或页面耗时。若存在回退或行为风险，保留基线。会话可能包含路径、源码映射、构建日志和产物，保持私有。
+
+## 在自己的脚本里读图
+
+如果要自行选择候选和计分，直接从 Skill 加载 [trials.cjs](../scripts/lib/rsdoctor/trials.cjs)。下面的例子在一次生产构建里先读取基线，再尝试一个全局 `minSize`。保留应用原有配置和插件。自定义脚本与 CLI 各自管理一次实验，同一编译器只挂载一次。
+
+```js
+const path = require('node:path');
+const { applyTrials } = require(path.join(skill, 'scripts/lib/rsdoctor/trials.cjs'));
+
+config.incremental = false;
+(config.plugins ??= []).push((compiler) => {
+  let first = true;
+  applyTrials(compiler, (compilation, timings) => {
+    const chunks = [...compilation.chunks].map((chunk) => ({
+      name: chunk.name,
+      modules: compilation.chunkGraph.getChunkModules(chunk).map((m) => m.identifier()),
+    }));
+    console.log({ timings, chunks });
+    if (first) {
+      first = false;
+      return { minSize: 15000 };
+    }
+    // 返回 undefined 后，原始构建继续。
+  });
+});
+```
+
+`skill` 是 Skill 目录的绝对路径，`config` 是应用的 Rspack 配置。回调可以异步返回完整的下一轮请求。省略 `minSize` 使用原阈值，省略 `pure` 使用原副作用分析。标纯时提供模块的绝对路径数组。需要继承上一轮设置时，由脚本保留并再次传入。相同标纯列表可复用分包前的图。只在回调期间读取图，后续分析使用复制出的普通数据，不要保留 `Compilation`、`Chunk` 或 `Module` 对象。

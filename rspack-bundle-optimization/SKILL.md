@@ -9,7 +9,7 @@ description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeed
 
 ## 用已知页面场景筛选候选
 
-优化 SplitChunks 或验证 Tree Shaking 假设时，优先读已有场景清单和构建索引。已知加载的 ChunkGroup 且项目支持 Rsdoctor 实验接口时，按 [Rsdoctor 实验命令](references/rsdoctor.md) 将本 Skill 的 `scripts/bin` 加到当前 shell 的 `PATH` 开头，使用 `rsdoctor optimize`。确定候选之前不访问网页、不录制请求、不注入页面 runtime。保持生产配置，启动一次构建，后续在同一次编译中搜索。
+优化 SplitChunks 或验证 Tree Shaking 假设时，优先读已有场景清单和构建索引。已知加载的 ChunkGroup 且项目的标准 Rspack binding 支持 Rsdoctor 实验时，按 [Rsdoctor 实验命令](references/rsdoctor.md) 将本 Skill 的 `scripts/bin` 加到当前 shell 的 `PATH` 开头，使用 `rsdoctor optimize`。确定候选之前不访问网页、不录制请求、不注入页面 runtime。保持生产配置，启动一次构建，后续在同一次编译中搜索。
 
 1. **固定页面范围。** 用截至业务就绪点实际触发的入口和异步 group 共同定义 `initialSize` 的范围。不能只取 initial chunks。不同场景单独计分。缺少加载证据时只能标为假设，不能从文件共用关系猜出唯一加载路径。缺失或匹配到多个 group 时停止给该场景打分。
 2. **先解释浪费。** 用 `rsdoctor optimize config --session "$session"` 读取当前编译的 `splitChunks`，用 `--id` 选定候选。看 `duplicates` 中最大的重复模块，确认哪些 group 同时加载它。结合 `query.cjs chunks`、各 origin 的依赖和项目的 cacheGroups，区分重复打包和固定名称导致的无关代码加载。前者可试共享拆分，后者优先查合并原因，避免盲调阈值。
@@ -18,7 +18,7 @@ description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeed
 5. **比较并淘汰。** 逐场景取 group 的 chunk 并集，模块在每个包含它的 chunk 中各计一次。比较相对原版和父候选的 `sourceBytes`、`duplicateBytes` 与 chunk 数，给首屏及首次交互分别做 `replay`。例如两个异步组共享一份依赖时，抽公共包可能让同时加载两组的页面少下一份，而单独访问任一组只会多一个请求。淘汰没有收益或有未解决行为风险的候选。体积和请求数相互冲突时说明取舍。
 6. **只验证入选方案。** 图上字节是拼接前的 `module.size()`，chunk 数也只是请求数的近似。无合适候选就 `close`。选定后才用 `verify` 完成基线、独立构建入选方案并验证页面。检查图与同阶段真实构建的差异、就绪条件、缺失和新增文件、错误、逐文件 raw/gzip/Brotli 及交互回退。若将改动写入项目，还要验证落地配置。明确区分估计、产物测量和真实页面结果。
 
-如果缺少实验 binding，沿用下文的构建索引与源码分析，注明跳过的实验。不要为每个猜想发起完整构建。针对单项实验，按用户指定范围报告依据、收益、代价和未验证项。完整审计仍需逐项执行下文所有检查和交付要求，实验评分不能替代导出链、源码或覆盖率证据。
+如果当前 binding 没有注册 `rspack:rsdoctor/optimization`，沿用下文的构建索引与源码分析，注明跳过的实验。不要为每个猜想发起完整构建。针对单项实验，按用户指定范围报告依据、收益、代价和未验证项。完整审计仍需逐项执行下文所有检查和交付要求，实验评分不能替代导出链、源码或覆盖率证据。
 
 ## 完整审计与实测
 

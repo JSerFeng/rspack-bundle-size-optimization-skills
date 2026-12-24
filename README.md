@@ -19,7 +19,9 @@ Add `--global` only for a global installation.
 
 The skill provides `rsdoctor optimize` for testing SplitChunks settings and
 tree-shaking assumptions in one build. It requires Node.js 22.13+ and the
-matching JavaScript API and native binding from [Rspack #18123](https://github.com/web-infra-dev/rspack/pull/18123).
+standard Node binding with [Rspack #18123](https://github.com/web-infra-dev/rspack/pull/18123).
+The skill uses the existing `experiments.createNativePlugin` to run trials.
+The usual `RsdoctorPlugin` options and reporting hooks stay unchanged.
 
 Run from the application directory. Set `skill` to the installed skill directory
 and use its CLI in the current shell. Replace the example entry and imports
@@ -41,7 +43,7 @@ rsdoctor optimize close --session "$session"
 ```
 
 See the [command guide](rspack-bundle-optimization/references/rsdoctor.md) for
-candidate export and page verification.
+candidate export, page verification and inspecting each trial in your own script.
 
 ## License
 
