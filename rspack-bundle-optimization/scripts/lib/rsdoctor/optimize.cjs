@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 const fs = require('node:fs'),
   path = require('node:path'),
   os = require('node:os');
@@ -6,36 +5,15 @@ const zlib = require('node:zlib');
 const { spawn } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
-const { digest, uniq, knownGroups, infer, project, score, assetPath } = require('./lib/rsdoctor/graph.cjs');
-const { renderSplitChunks } = require('./lib/rsdoctor/split-config.cjs');
-const { publish, wait } = require('./lib/rsdoctor/channel.cjs');
-const { bundleGroups, indexBuild, pureFiles } = require('./lib/rsdoctor/bundle.cjs');
+const { digest, uniq, knownGroups, infer, project, score, assetPath } = require('./graph.cjs');
+const { renderSplitChunks } = require('./split-config.cjs');
+const { publish, wait } = require('./channel.cjs');
 const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 const write = (f, data) =>
   fs.writeFileSync(f, JSON.stringify(data, null, 2), { flag: 'wx', mode: 0o600 });
 const print = (o) => console.log(JSON.stringify(o, null, 2));
-const end = process.argv.indexOf('--');
-const command = end < 0 ? [] : process.argv.slice(end + 1);
-const args = process.argv.slice(2, end < 0 ? undefined : end);
-const {
-  values: opt,
-  positionals: [action],
-} = parseArgs({
-  args,
-  allowPositionals: true,
-  options: {
-    ...Object.fromEntries(
-      'session from id groups groupFile entry route ready compiler core minSize sizes db requests baseRequests cdp url format out'
-        .split(' ')
-        .map((k) => [k, { type: 'string' }]),
-    ),
 
-    help: { type: 'boolean' },
-    pure: { type: 'string', multiple: true },
-    pureModule: { type: 'string', multiple: true },
-  },
-});
-function exportConfig(dir, candidate) {
+function exportConfig(dir, candidate, opt) {
   const snapshot = path.join(dir, 'splitChunks.json');
   if (!fs.existsSync(snapshot))
     throw Error('No splitChunks snapshot. Start a new session with the updated skill.');
@@ -53,7 +31,7 @@ function exportConfig(dir, candidate) {
   fs.writeFileSync(out, content, { flag: 'wx', mode: 0o600 });
   print({ id, compiler, format, out });
 }
-function buildCommand(root) {
+function buildCommand(root, command) {
   if (command.length) return command;
   const pkg = read(path.join(root, 'package.json'));
   if (!pkg.scripts?.build) throw Error('No build script. Supply an explicit command after --');
@@ -81,7 +59,7 @@ function launch(job, dir, settings, replay) {
   write(file, { ...job, dir, settings, replay });
   const log = fs.openSync(path.join(dir, 'build.log'), 'wx', 0o600);
   try {
-    const child = spawn(process.execPath, [path.join(__dirname, 'lib/rsdoctor/channel.cjs'), file], {
+    const child = spawn(process.execPath, [require.resolve('./channel.cjs'), file], {
       detached: true,
       stdio: ['ignore', log, log],
     });
@@ -101,10 +79,13 @@ async function close(dir) {
     publish(path.join(dir, 'request.json'), { id: 'close' });
   return finish(dir);
 }
-function demand(graph) {
+function demand(graph, opt) {
   const names = opt.groupFile ? read(opt.groupFile) : opt.groups?.split(',')?.map((x) => x.trim());
   if (!Array.isArray(names)) throw Error('Supply known loaded groups via --groups or --groupFile');
-  if (opt.db) return bundleGroups(graph, path.resolve(opt.db), names, opt.entry);
+  if (opt.db) {
+    const { bundleGroups } = require('./bundle.cjs');
+    return bundleGroups(graph, path.resolve(opt.db), names, opt.entry);
+  }
   return knownGroups(graph, names, opt.entry);
 }
 function measurements(dir, files) {
@@ -131,7 +112,7 @@ function compare(a, b) {
       .map((k) => [k, b[k] - a[k]]),
   );
 }
-async function capture(job, dir, baseline) {
+async function capture(job, dir, baseline, opt) {
   const input = baseline ? opt.baseRequests : opt.requests;
   if (input) {
     const data = read(input);
@@ -146,7 +127,7 @@ async function capture(job, dir, baseline) {
       }),
     };
   }
-  const { record, tab } = require('./lib/rsdoctor/browser.cjs');
+  const { record, tab } = require('./browser.cjs');
   if (!baseline && opt.cdp) return tab(job, opt.cdp, opt.url);
   return record(job, dir);
 }
@@ -223,15 +204,37 @@ function assess(graph, scenario) {
   const { files, ...metrics } = score(graph, selected);
   return { chunks: uniq(selected.flatMap((g) => g.chunks)).length, ...metrics };
 }
-async function main() {
-  if (opt.help) {
+module.exports = async function optimize(argv) {
+  const end = argv.indexOf('--');
+  const command = end < 0 ? [] : argv.slice(end + 1);
+  const args = end < 0 ? argv : argv.slice(0, end);
+  const {
+    values: opt,
+    positionals: [action, ...extra],
+  } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      ...Object.fromEntries(
+        'session from id groups groupFile entry route ready compiler core minSize sizes db requests baseRequests cdp url format out'
+          .split(' ')
+          .map((k) => [k, { type: 'string' }]),
+      ),
+      help: { type: 'boolean', short: 'h' },
+      pure: { type: 'string', multiple: true },
+      pureModule: { type: 'string', multiple: true },
+    },
+  });
+  if (opt.help || !action) {
     console.log([
+      'Usage: rsdoctor optimize <command> [options]',
       'Run in the project with a matching Rsdoctor optimization binding.',
-      'start (--groups names | --groupFile file) [--db index.sqlite] [--entry name] [--ready selector] [-- build command]',
+      '',
+      'start (--groups names | --groupFile file) [--db index.sqlite] [--entry name] [--ready selector] [--core path] [--compiler name] [-- build command]',
       'search --session dir --sizes 10000,30000 [--from id]',
       'fork --session dir [--from id] [--minSize bytes] [--pure path | --db index.sqlite --pureModule id]',
       'show --session dir [--id id]',
-      'export-config --session dir [--id id] [--format json|cjs] [--out file] (default: base)',
+      'config --session dir [--id id] [--format json|cjs] [--out file] (default: base)',
       'replay --session dir --id id (--groups names | --groupFile file) [--db index.sqlite]',
       'verify --session dir --id id [--baseRequests file --requests file]',
       'close --session dir',
@@ -239,10 +242,12 @@ async function main() {
     ].join('\n'));
     return;
   }
-  if (!['start', 'show', 'export-config', 'replay', 'fork', 'search', 'close', 'verify'].includes(action))
-    throw Error('Expected start, show, export-config, replay, fork, search, close or verify');
-  if (action !== 'export-config' && (opt.out !== undefined || opt.format !== undefined))
-    throw Error('--out and --format require export-config');
+  if (extra.length) throw Error('Unexpected argument: ' + extra[0]);
+  if (command.length && action !== 'start') throw Error('Only start accepts a build command after --');
+  if (!['start', 'show', 'config', 'replay', 'fork', 'search', 'close', 'verify'].includes(action))
+    throw Error('Expected start, show, config, replay, fork, search, close or verify');
+  if (action !== 'config' && (opt.out !== undefined || opt.format !== undefined))
+    throw Error('--out and --format require config');
   if (action !== 'verify' && (opt.requests || opt.cdp || opt.url || opt.baseRequests))
     throw Error('Page capture is only available during verify');
   if (opt.pureModule && (!opt.db || !['search', 'fork'].includes(action)))
@@ -260,7 +265,7 @@ async function main() {
   if (action === 'start') {
     const job = {
       project: root,
-      cmd: buildCommand(root),
+      cmd: buildCommand(root, command),
       core: opt.core ?? '@rspack/core',
       compiler: opt.compiler,
       route: opt.route || '/',
@@ -271,7 +276,7 @@ async function main() {
     launch(job, dir, settings, true);
     const graph = await wait(dir, path.join(dir, 'base.json'));
     try {
-      const scenario = demand(graph);
+      const scenario = demand(graph, opt);
       const result = {
         id: 'base',
         settings,
@@ -302,10 +307,11 @@ async function main() {
     if (!/^(base|[0-9a-f]{20})$/.test(id)) throw Error('Invalid candidate');
     return read(path.join(dir, id + '.result.json'));
   }
-  if (action === 'export-config') return exportConfig(dir, lookup(opt.id ?? opt.from ?? 'base'));
+  if (action === 'config') return exportConfig(dir, lookup(opt.id ?? opt.from ?? 'base'), opt);
   const baseline = lookup('base');
   const parent = lookup(opt.from || 'base');
   if (action === 'show') return print(lookup(opt.id || parent.id));
+  const { indexBuild, pureFiles } = require('./bundle.cjs');
   const releaseLock = await acquireLock(session);
   try {
     if (action === 'close') {
@@ -315,7 +321,7 @@ async function main() {
     const graph = guardInputs(dir);
     if (action === 'replay') {
       const candidate = lookup(opt.id || parent.id);
-      const other = demand(graph);
+      const other = demand(graph, opt);
       const first = assess(graph, other);
       const next = assess(read(path.join(dir, candidate.id + '.json')), other);
       return print({ id: candidate.id, reused: true, graph: next, delta: compare(first, next) });
@@ -339,7 +345,7 @@ async function main() {
       };
       guardInputs(dir);
       async function measure(g, folder, first) {
-        const trace = await capture(job, folder, first);
+        const trace = await capture(job, folder, first, opt);
         write(path.join(run, first ? 'baseline.json' : 'record.json'), trace);
         const observed = infer(g, trace.requests, scenario.entry);
         const predicted = project(g, scenario);
@@ -431,8 +437,4 @@ async function main() {
   } finally {
     releaseLock();
   }
-}
-main().catch((e) => {
-  console.error(e.message);
-  process.exitCode = 1;
-});
+};

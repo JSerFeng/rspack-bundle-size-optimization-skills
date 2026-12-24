@@ -9,10 +9,10 @@ description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeed
 
 ## 用已知页面场景筛选候选
 
-优化 SplitChunks 或验证 Tree Shaking 假设时，优先读已有场景清单和构建索引。已知加载的 ChunkGroup 且项目支持 Rsdoctor 实验接口时，按 [Rsdoctor 实验命令](references/rsdoctor.md) 使用本 Skill 的 `scripts/optimize.cjs`。确定候选之前不访问网页、不录制请求、不注入页面 runtime。保持生产配置，启动一次构建，后续在同一次编译中搜索。
+优化 SplitChunks 或验证 Tree Shaking 假设时，优先读已有场景清单和构建索引。已知加载的 ChunkGroup 且项目支持 Rsdoctor 实验接口时，按 [Rsdoctor 实验命令](references/rsdoctor.md) 将本 Skill 的 `scripts/bin` 加到当前 shell 的 `PATH` 开头，使用 `rsdoctor optimize`。确定候选之前不访问网页、不录制请求、不注入页面 runtime。保持生产配置，启动一次构建，后续在同一次编译中搜索。
 
 1. **固定页面范围。** 用截至业务就绪点实际触发的入口和异步 group 共同定义 `initialSize` 的范围。不能只取 initial chunks。不同场景单独计分。缺少加载证据时只能标为假设，不能从文件共用关系猜出唯一加载路径。缺失或匹配到多个 group 时停止给该场景打分。
-2. **先解释浪费。** 用 `export-config --session "$session"` 读取当前编译的 `splitChunks`，用 `--id` 选定候选。看 `duplicates` 中最大的重复模块，确认哪些 group 同时加载它。结合 `query.cjs chunks`、各 origin 的依赖和项目的 cacheGroups，区分重复打包和固定名称导致的无关代码加载。前者可试共享拆分，后者优先查合并原因，避免盲调阈值。
+2. **先解释浪费。** 用 `rsdoctor optimize config --session "$session"` 读取当前编译的 `splitChunks`，用 `--id` 选定候选。看 `duplicates` 中最大的重复模块，确认哪些 group 同时加载它。结合 `query.cjs chunks`、各 origin 的依赖和项目的 cacheGroups，区分重复打包和固定名称导致的无关代码加载。前者可试共享拆分，后者优先查合并原因，避免盲调阈值。
 3. **一次只改一个因素。** 先在可能被抽取的共享模块集合大小两侧各试一个全局数值 `minSize`。若分包不变，查组内覆盖、`minChunks`、`enforce` 和请求数限制。没有新证据就停止扩大搜索。任意 cacheGroup 改写、源码和 loader 变化超出当前重跑能力。
 4. **单独检验 Tree Shaking。** `reviewSideEffects` 只提供调查线索。用下文的导出链和源码检查核实顶层初始化、样式、注册及传递副作用。仅对明确的 JS/TS 文件试验 `sideEffects: false`，先独立计分，再从该结果用 `--from` 继续试分包。依赖优化、重建 ChunkGraph、分包依次执行。同一棵图只改阈值时复用分包前的图。绝不按低覆盖率或体积收益自动标纯。
 5. **比较并淘汰。** 逐场景取 group 的 chunk 并集，模块在每个包含它的 chunk 中各计一次。比较相对原版和父候选的 `sourceBytes`、`duplicateBytes` 与 chunk 数，给首屏及首次交互分别做 `replay`。例如两个异步组共享一份依赖时，抽公共包可能让同时加载两组的页面少下一份，而单独访问任一组只会多一个请求。淘汰没有收益或有未解决行为风险的候选。体积和请求数相互冲突时说明取舍。

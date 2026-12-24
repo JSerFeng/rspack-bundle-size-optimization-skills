@@ -6,7 +6,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { knownGroups, project, score } = require('../lib/rsdoctor/graph.cjs');
 
-const optimizeBin = require.resolve('../optimize.cjs');
+const optimizeArgs = [require.resolve('../bin/rsdoctor'), 'optimize'];
 const probePath = require.resolve('../lib/rsdoctor/probe.cjs');
 
 function graph(shared) {
@@ -48,13 +48,35 @@ test('a known scenario requires one entry and detects ambiguous or missing origi
   assert.equal(project(base, scenario).missing.length, 1);
 });
 
+test('rsdoctor optimize exposes the packaged command and config help', () => {
+  const bin = require('../package.json').bin.rsdoctor;
+  assert.equal(path.resolve(__dirname, '..', bin), optimizeArgs[0]);
+  const result = process.platform === 'win32'
+    ? spawnSync(process.execPath, [...optimizeArgs, '--help'], { encoding: 'utf8' })
+    : spawnSync('rsdoctor', ['optimize', '--help'], {
+        env: { ...process.env, PATH: path.dirname(optimizeArgs[0]) + path.delimiter + process.env.PATH },
+        encoding: 'utf8',
+      });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Usage: rsdoctor optimize/);
+  assert.match(result.stdout, /config --session/);
+});
+
+test('rsdoctor rejects unknown commands before opening a session', () => {
+  for (const args of [['config'], ['optimize', 'unknown'], ['optimize', 'config', 'extra']]) {
+    const result = spawnSync(process.execPath, [optimizeArgs[0], ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Unknown command|Expected start|Unexpected argument/);
+  }
+});
+
 test('no implicit page capture or build with unknown demand', () => {
   for (const [args, message] of [
     [['start'], /Known --groups/],
     [['search', '--requests', 'fake.json'], /only available during verify/],
     [['fork', '--pureModule', 'mod_unknown'], /--db/],
   ]) {
-    const result = spawnSync(process.execPath, [optimizeBin, ...args], { encoding: 'utf8' });
+    const result = spawnSync(process.execPath, [...optimizeArgs, ...args], { encoding: 'utf8' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, message);
   }
@@ -67,7 +89,7 @@ test('detects package.json build script overwriting NODE_OPTIONS before launchin
       path.join(dir, 'package.json'),
       JSON.stringify({ scripts: { build: 'NODE_OPTIONS=--max-old-space-size=8192 rspack build' } }),
     );
-    const res = spawnSync(process.execPath, [optimizeBin, 'start', '--groups', 'main'], {
+    const res = spawnSync(process.execPath, [...optimizeArgs, 'start', '--groups', 'main'], {
       cwd: dir,
       encoding: 'utf8',
     });
@@ -124,7 +146,7 @@ test('allows monorepo ../ baseline graph paths for --pure while rejecting unlist
     // Unlisted ../ path must still be rejected
     const bad = spawnSync(
       process.execPath,
-      [optimizeBin, 'fork', '--session', session, '--pure', '../../evil.js'],
+      [...optimizeArgs, 'fork', '--session', session, '--pure', '../../evil.js'],
       { cwd: projectDir, encoding: 'utf8' },
     );
     assert.equal(bad.status, 1);
@@ -134,7 +156,7 @@ test('allows monorepo ../ baseline graph paths for --pure while rejecting unlist
     const child = spawn(
       process.execPath,
       [
-        optimizeBin,
+        ...optimizeArgs,
         'fork',
         '--session',
         session,

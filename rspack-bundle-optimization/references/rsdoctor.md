@@ -2,7 +2,14 @@
 
 ## 启动条件
 
-在应用目录运行。下文的 `skill` 指本 Skill 的绝对路径，`tool="$skill/scripts/optimize.cjs"`。使用 Node 22.13+ 和本 Skill 的脚本依赖。先检查构建命令及 pre/post 脚本，避免上传、发布、清理或改写业务文件。工具重定向编译输出，无法隔离其他脚本或插件的副作用。
+在应用目录运行，使用 Node 22.13+ 和本 Skill 的脚本依赖。将 `skill` 设为本 Skill 的绝对路径，在当前 shell 中优先使用随 Skill 提供的命令。
+
+```sh
+export PATH="$skill/scripts/bin:$PATH"
+rsdoctor optimize --help
+```
+
+若 shell 不保留环境变量，可将下文的 `rsdoctor` 替换为 `node "$skill/scripts/bin/rsdoctor"`。先检查构建命令及 pre/post 脚本，避免上传、发布、清理或改写业务文件。工具重定向编译输出，无法隔离其他脚本或插件的副作用。
 
 快速搜索依赖带 `experiments.RsdoctorPlugin({ onOptimizationTrial })` 的 Rspack JS 层和匹配的原生 binding。不要只按版本号判断支持。使用生产构建，会话会自动关闭持久化缓存与增量建图，并自动挂载本 Skill 的 `BundleEvidencePlugin`（实验构建中避免重复配置它）。多编译器用 `--compiler client` 明确选中一个浏览器编译器。若使用本地或非默认 `@rspack/core`，传 `--core /abs/path/to/rspack/dist/index.js` 即可同时接管构建进程内的 CJS 与 ESM 导入。若 `package.json` 的 `build` 脚本写死了 `NODE_OPTIONS=...`（会覆盖工具注入的钩子），改在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
 
@@ -11,8 +18,7 @@
 已有确定的场景时，可用 group 名、唯一 import 请求或稳定键。入口可在数组中或单独用 `--entry` 指定。列表很长或包含逗号时改用 `--groupFile` 传入 JSON 字符串数组。以下命令中的应用名、阈值和选择器都要替换成当前项目的值。
 
 ```sh
-tool="$skill/scripts/optimize.cjs"
-node "$tool" start --entry main --groups './alpha,./beta' --route / --ready '#ready'
+rsdoctor optimize start --entry main --groups './alpha,./beta' --route / --ready '#ready'
 ```
 
 默认从项目推断包管理器并执行 build 脚本。需要自定义命令时在最后追加 `-- pnpm run build:prod`。命令与构建日志会保存在本地，避免在参数中放密钥。
@@ -22,7 +28,7 @@ node "$tool" start --entry main --groups './alpha,./beta' --route / --ready '#re
 ```sh
 node "$skill/scripts/query.cjs" status --db "$index"
 node "$skill/scripts/query.cjs" chunks --db "$index"
-node "$tool" start --db "$index" --groups "$knownGroupIds" --ready "$ready"
+rsdoctor optimize start --db "$index" --groups "$knownGroupIds" --ready "$ready"
 ```
 
 保存响应里的 `session`。生产构建在执行常规 chunk 优化前暂停。Rsdoctor 在独立的 PluginDriver 中计算基线。十分钟无操作后原构建继续，不能再添加新实验。只使用本次任务创建的私有目录。源码、配置、依赖、插件或环境变化后重新开始，工具只检查部分本地文件的大小和修改时间。
@@ -32,9 +38,9 @@ node "$tool" start --db "$index" --groups "$knownGroupIds" --ready "$ready"
 在原项目目录运行。默认导出本次构建的基线，指定 `--id` 后导出该候选继承并修改后的配置。可以在 `close` 之后使用，无需再次编译。旧会话如果没有配置快照，需要重新 `start` 才能导出。
 
 ```sh
-node "$tool" export-config --session "$session"
-node "$tool" export-config --session "$session" --id "$candidate" --out splitChunks.json
-node "$tool" export-config --session "$session" --id "$candidate" --out splitChunks.cjs
+rsdoctor optimize config --session "$session"
+rsdoctor optimize config --session "$session" --id "$candidate" --out splitChunks.json
+rsdoctor optimize config --session "$session" --id "$candidate" --out splitChunks.cjs
 ```
 
 默认 JSON 提供 `id`、`compiler` 和 `splitChunks`。快照取自编译器补齐默认值后的 JS 配置，保留原有 cacheGroups、禁用项和显式的组内阈值。候选只覆盖当前接口支持的全局 `minSize`，组内缺省值由 Rspack 处理。标纯假设单独看 `show` 的 `settings.pure`。
@@ -51,9 +57,9 @@ config.optimization.splitChunks = applySplitChunks(config.optimization.splitChun
 ## 串行搜索和复用
 
 ```sh
-node "$tool" search --session "$session" --sizes 10000,20000,30000
-node "$tool" show --session "$session" --id "$candidate"
-node "$tool" replay --session "$session" --id "$candidate" --entry main --groups './alpha'
+rsdoctor optimize search --session "$session" --sizes 10000,20000,30000
+rsdoctor optimize show --session "$session" --id "$candidate"
+rsdoctor optimize replay --session "$session" --id "$candidate" --entry main --groups './alpha'
 ```
 
 `search` 返回每个候选的 ID、配置、耗时、相对基线的 `delta` 和相对父配置的 `vsParent`，差值均为候选减对照。基线 ID 是 `base`。`show` 查看具体模块和重复来源。`replay` 只在保存的图上换场景计分，也可传 `--db "$index" --groups "$otherGroupIds"`。不访问页面、不生成逐候选的产物或索引。
@@ -61,9 +67,9 @@ node "$tool" replay --session "$session" --id "$candidate" --entry main --groups
 用 `module`、`refs`、`chain` 和 `source` 逐层检查导入者与初始化逻辑。下方的 `treeId` 是第一条命令返回的 ID。模块 ID 必须唯一匹配同一资源和 identifier。没有索引时可用 `--pure src/panel.js` 指定相对 compiler context 的精确路径。它只是假设实验，显式包元数据或规则可能使真实结果不同。
 
 ```sh
-node "$tool" fork --session "$session" --db "$index" --pureModule "$moduleId"
-node "$tool" search --session "$session" --from "$treeId" --sizes 10000,20000
-node "$tool" fork --session "$session" --from "$treeId" --minSize 15000
+rsdoctor optimize fork --session "$session" --db "$index" --pureModule "$moduleId"
+rsdoctor optimize search --session "$session" --from "$treeId" --sizes 10000,20000
+rsdoctor optimize fork --session "$session" --from "$treeId" --minSize 15000
 ```
 
 `--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试阈值可复用分包前快照，切换到另一组可能需要重建。单列 `timingsMs` 的图恢复、依赖优化、建图、chunk 优化和数据提取，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
@@ -72,10 +78,10 @@ node "$tool" fork --session "$session" --from "$treeId" --minSize 15000
 
 ## 结束或验证
 
-没有胜出候选时运行 `node "$tool" close --session "$session"`，让基线完成，返回 `bundle.index`，不启动浏览器。有候选时直接执行下列命令。
+没有胜出候选时运行 `rsdoctor optimize close --session "$session"`，让基线完成，返回 `bundle.index`，不启动浏览器。有候选时直接执行下列命令。
 
 ```sh
-node "$tool" verify --session "$session" --id "$candidate"
+rsdoctor optimize verify --session "$session" --id "$candidate"
 ```
 
 工具让原构建完成，再独立构建一次入选配置。用 `graphError.before`、`graphError.after` 分别检查两张实验图与对应真实构建同阶段的计分差异。差值非零先查原因，零值也只说明这些汇总指标相同。用本 Skill 的 `query.cjs` 查询 `bundle.before.index` 和 `bundle.after.index`。两者都只含构建数据。需要 coverage 或 FCP/LCP 时按[采集说明](data-capture.md)分开实测并匹配各自的构建。

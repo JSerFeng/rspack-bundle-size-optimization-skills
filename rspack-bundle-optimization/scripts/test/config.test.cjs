@@ -18,7 +18,7 @@ function setup(t) {
   save('base/exit.json', { status: 0 });
   const run = (...args) => spawnSync(
     process.execPath,
-    [require.resolve('../optimize.cjs'), 'export-config', '--session', session, ...args],
+    [require.resolve('../bin/rsdoctor'), 'optimize', 'config', '--session', session, ...args],
     { cwd: root, encoding: 'utf8' },
   );
   const json = (...args) => {
@@ -29,7 +29,7 @@ function setup(t) {
   return { root, save, run, json };
 }
 
-test('export-config reads the selected saved trial without an active compiler or a graph', (t) => {
+test('rsdoctor optimize config reads the selected saved trial without an active compiler or a graph', (t) => {
   const { root, save, run, json } = setup(t);
   const prefix = 'vendor-';
   const original = {
@@ -69,7 +69,7 @@ test('export-config reads the selected saved trial without an active compiler or
   assert.match(run('--id', '../bad').stderr, /Invalid candidate/);
 });
 
-test('export-config explains missing snapshots from older sessions', (t) => {
+test('rsdoctor optimize config explains missing snapshots from older sessions', (t) => {
   const { run } = setup(t);
   const result = run();
   assert.equal(result.status, 1);
