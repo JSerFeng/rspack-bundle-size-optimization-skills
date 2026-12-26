@@ -1,0 +1,14 @@
+#!/usr/bin/env node
+const [command, ...args] = process.argv.slice(2);
+
+if (!command || command === '--help' || command === '-h') {
+  console.log('Usage: rsdoctor optimize <command> [options]\n\nRun rsdoctor optimize --help for available commands.');
+} else if (command === 'optimize') {
+  require('../lib/rsdoctor/optimize.cjs')(args).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+} else {
+  console.error('Unknown command: ' + command + '. Run rsdoctor --help.');
+  process.exitCode = 1;
+}

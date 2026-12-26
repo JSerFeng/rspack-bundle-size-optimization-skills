@@ -6,6 +6,7 @@
     "node": ">=22.13.0"
   },
   "bin": {
+    "rsdoctor": "bin/rsdoctor",
     "rspack-bundle-query": "query.cjs"
   },
   "scripts": {

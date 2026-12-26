@@ -1,20 +1,32 @@
 ---
 name: rspack-bundle-optimization
-description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeedy. Use for bundle-size audits, optimization changes, tree-shaking, splitChunks, ECMAScript targets, browser loading analysis, or FCP/LCP verification.
+description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeedy. Use for bundle-size audits, optimization changes, tree-shaking, splitChunks, ECMAScript targets, browser loading analysis, FCP/LCP verification, or comparing page scenarios from known ChunkGroups with Rsdoctor.
 ---
 
-# 分析已抓取的数据
+# 优化 Rspack 页面与产物体积
 
-按项目需要编写并接入数据收集插件，见 [data-capture](references/data-capture.md)。
-默认使用 Skill 自带的 `scripts/capture-plugin.cjs` 保存构建，`scripts/record.cjs` 连接 Chrome
-录制 coverage，再由 `scripts/query.cjs index` 一步完成 sourcemap 分析和建库，并通过 `status`/`chunks`/`modules`/`module`/`source`/`refs`/`chain` 按需查询（详见 [query-cli.md](references/query-cli.md)）。
-逐个执行所有在下面列出的优化检查项目，必须全部项目都执行，如果有失败则尝试修复后重试。
+从用户要优化的页面和动作开始。例如「进入会话到输入框可用」和「首次打开文档」是两个场景。先确认各自的完成条件、已有证据和目标指标。如果用户只给了页面、路由或笼统的优化目标，由 Agent 自己查看项目路由、动态加载代码和构建配置，找出对应的入口与异步加载模块（缺少真实页面加载记录时在结论中注明为静态路径假设），不要反过来让用户提供打包器内部参数。由 Agent 找到项目的生产构建命令，管理实验和清理工作。用户无需启动服务或操作会话。只讨论方案时不改代码。
 
-## 真实启动项目
+## 用已知页面场景筛选候选
 
-设法访问到项目中的 Rspack 配置，让 Rspack 可以在生产环境的条件下启动起来（主要是 providedExports, usedExports, innerGraph 一定需要开启才能分析 export），但需要关闭 concatenateModules 配置，因为他会妨碍后续对 export usage 的分析，可以关闭其他对产物无关的插件来验证，然后设法启动首屏，等待首屏的稳定，确保页面加载完成。
+优化 SplitChunks 或验证 Tree Shaking 假设时，优先读已有场景清单和构建索引。已知加载的 ChunkGroup 且项目使用的 Rspack JS 包和 Node binding 支持 Rsdoctor 实验时，按 [Rsdoctor 实验命令](references/rsdoctor.md) 将本 Skill 的 `scripts/bin` 加到当前 shell 的 `PATH` 开头，使用 `rsdoctor optimize`。确定候选之前不访问网页、不录制请求、不注入页面 runtime。优先通过临时配置注册插件并传 `--config-plugin`。保留生产优化配置，启动一次构建，后续在同一次编译中搜索。`start` 返回时基线已写到 `emitted.outputPath`。先核对 `emitted.graphError`，差异不为零时查清原因再解释收益。`emitted.measurement` 给出已知组对应文件的实际体积，不能当作浏览器加载记录。
 
-如果改动会影响首屏加载，先用项目原本的生产构建跑一次 `scripts/scan.cjs` 留作 FCP/LCP 基线；优化后再用同样的生产配置重新构建，在同一页面和就绪条件下加 `--against` 复测对比（用法见 [首屏耗时对比](references/data-capture.md#首屏耗时对比)）。耗时测试和 coverage 录制要分开跑。如果环境限制拿不到页面或基线，照常输出体积和归因分析，注明首屏耗时未实测即可。
+1. **固定页面范围。** 用截至业务就绪点实际触发的入口和异步 group 共同定义 `initialSize` 的范围。不能只取 initial chunks。不同场景单独计分。缺少加载证据时只能标为假设，不能从文件共用关系猜出唯一加载路径。缺失或匹配到多个 group 时停止给该场景打分。
+2. **先解释浪费。** 用 `rsdoctor optimize config --session "$session"` 读取当前编译的 `splitChunks`，用 `--id` 选定候选。看 `duplicates` 中最大的重复模块，确认哪些 group 同时加载它。结合 `query.cjs chunks`、各 origin 的依赖和项目的 cacheGroups，区分重复打包和固定名称导致的无关代码加载。前者可试共享拆分，后者优先查合并原因，避免盲调阈值。
+3. **一次只改一个因素。** 先在可能被抽取的共享模块集合大小两侧各试一个全局数值 `minSize`。若分包不变，查组内覆盖、`minChunks`、`enforce` 和请求数限制。没有新证据就停止扩大搜索。任意 cacheGroup 改写、源码和 loader 变化超出当前重跑能力。
+4. **单独检验 Tree Shaking。** `reviewSideEffects` 只提供调查线索。用下文的导出链和源码检查核实顶层初始化、样式、注册及传递副作用。仅对明确的 JS/TS 文件试验 `sideEffects: false`，先独立计分，再从该结果用 `--from` 继续试分包。依赖优化、重建 ChunkGraph、分包依次执行。同一棵图只改阈值时复用分包前的图。绝不按低覆盖率或体积收益自动标纯。
+5. **比较并淘汰。** 逐场景取 group 的 chunk 并集，模块在每个包含它的 chunk 中各计一次。比较相对原版和父候选的 `sourceBytes`、`duplicateBytes` 与 chunk 数，给首屏及首次交互分别做 `replay`。例如两个异步组共享一份依赖时，抽公共包可能让同时加载两组的页面少下一份，而单独访问任一组只会多一个请求。淘汰没有收益或有未解决行为风险的候选。体积和请求数相互冲突时说明取舍。
+6. **只验证入选方案。** 图上字节是拼接前的 `module.size()`，chunk 数也只是请求数的近似。无合适候选就 `close`。选定后才用 `verify` 结束实验、独立构建入选方案并验证两版页面。检查图与同阶段真实构建的差异、就绪条件、缺失和新增文件、错误、逐文件 raw/gzip/Brotli 及交互回退。若将改动写入项目，还要验证落地配置。明确区分估计、产物测量和真实页面结果。
+
+如果当前 Rspack 缺少 `RsdoctorPlugin.getCompilerHooks(compiler).optimizationTrial` 或配套的 Node binding，沿用下文的构建索引与源码分析，注明跳过的实验。不要为每个猜想发起完整构建。针对单项实验，按用户指定范围报告依据、收益、代价和未验证项。完整审计仍需逐项执行下文所有检查和交付要求，实验评分不能替代导出链、源码或覆盖率证据。
+
+## 完整审计与实测
+
+按项目需要接入[数据收集插件](references/data-capture.md)。默认使用本 Skill 的 `scripts/capture-plugin.cjs` 保存构建，`scripts/record.cjs` 连接 Chrome 录制 coverage，再用 `scripts/query.cjs index` 完成 sourcemap 分析和建库。通过 `status`、`chunks`、`modules`、`module`、`source`、`refs`、`chain` 按需查询，详见 [query-cli.md](references/query-cli.md)。检查失败时尝试修复后重试。
+
+在生产条件下开启 `providedExports`、`usedExports` 和 `innerGraph`。单独分析 export usage 时关闭 `concatenateModules` 以保留模块边界。诊断构建与生产测量分开，不能混用两者的索引或产物。
+
+如果改动影响首屏，在选定候选后、落地修改前，先用原版生产产物跑 `scripts/scan.cjs` 留下 FCP/LCP 基线。优化后在相同生产条件、页面和就绪点加 `--against` 复测，见[首屏耗时对比](references/data-capture.md#首屏耗时对比)。耗时测试和 coverage 录制分开跑。若无法访问页面或取得基线，照常输出体积和归因分析，并注明未实测的指标。
 
 ## 检查 Chunk 是否包含非必要 Module
 
@@ -89,11 +101,13 @@ description: Optimize JavaScript emitted or loaded by Rspack, Rsbuild, or Rspeed
 
 ## 交付要求
 
-需要向用户说明 coverage 每个模块的情况，包括哪些模块覆盖率低、哪些模块完全没有执行，以及每个模块的导出使用情况和分析结果。
-然后你需要再次确认这些覆盖率低的所有 module 的所有使用的 export 是否全部通过 cli 查询到了各自的 root，并且完整确认了每一层的源代码，如果有任何还没有通过检查的 export，不能够完成你的任务，而是应该继续去查询，直到全部 export 都确实查询了源代码，并且确实每一层的使用方式都确认是满足用户预期的使用，才可以完成任务。
+交付前，先确认所有低覆盖率且占体积的模块都已查完：每个被用到的导出都要通过 `query.cjs` 追到最上层的引用位置，逐层看源码确认是否符合业务本意；记录下来的优化点也都要逐个验证完。若改动影响首屏，还需确认生产构建的压缩体积和 FCP/LCP 没有回退（任一项有回退先排查原因，不能直接算作收益）、相关交互正常。
 
-以及检查完整你记录的需要优化的模块是否真的全部优化完毕，如果没有也需要返工去检查，不断检查，直到所有记录的优化点都确认优化完成。
+把逐个模块的覆盖率、导出引用链和全部实验记录整理到单独的详细报告文件中，并同步保存一份结构化 `report.json`（包含结论状态、测量级别、各场景前后数据、推荐修改项与文件、已排除方案及原因、详细报告与索引文件路径）供其他 Agent 读取，不要把长篇模块排查过程直接堆在回复正文里。
 
-最终需要向用户交付一份完整的分析报告，包含每个模块的覆盖率、导出使用情况、分析过程、优化思路以及改动 diff。报告应清晰展示每个模块的分析结果和优化状态，确保用户能够理解每一项优化的依据和效果。
+直接回复给用户的内容要面向不熟悉打包底层的业务开发，用页面和业务代码的说法代替打包器内部术语（例如用具体的页面和操作代替 ChunkGroup，用页面加载的 JS/CSS 请求数代替 chunk 数，用文件之间的实际引用关系解释为什么某个大模块被带了进来、为什么改了不会坏），按以下四部分输出：
 
-如果做了首屏优化，报告里还要补充生产 JS 体积变化，以及 FCP/LCP 改动前后的中位数、各次采样数据和对比结论。只要 FCP 或 LCP 有回退，就需要先排查原因，不能直接算作收益；改动影响到的交互逻辑也要通过项目测试或手动验证确认正常。
+1. **结论**：直接说明建议修改哪几处（或建议保持现状），并注明当前数字是构建图估算、构建产物压缩后实测，还是浏览器首屏 FCP/LCP 实测。
+2. **对页面的影响**：按具体页面和操作列出体积变化、JS/CSS 请求数变化（以及实测的 FCP/LCP 中位数变化），同时写明对其他页面的代价或取舍。
+3. **具体修改与原因**：给出具体到文件的配置或代码 diff，用一两句话讲清楚代码引用上的原因，以及为什么这样改不影响现有功能。
+4. **验证与排除项**：列出合入前需要检查的 1～2 个页面功能点；用两三行简述试过但被排除的方案和原因，避免重复尝试；最后附上详细报告文件和 `report.json` 的路径。
