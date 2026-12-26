@@ -31,12 +31,12 @@ function exportConfig(dir, candidate, opt) {
   fs.writeFileSync(out, content, { flag: 'wx', mode: 0o600 });
   print({ id, compiler, format, out });
 }
-function buildCommand(root, command) {
+function buildCommand(root, command, needsPreload) {
   if (command.length) return command;
   const pkg = read(path.join(root, 'package.json'));
   if (!pkg.scripts?.build) throw Error('No build script. Supply an explicit command after --');
   if (
-    /\bNODE_OPTIONS\s*=/.test(pkg.scripts.build) &&
+    needsPreload && /\bNODE_OPTIONS\s*=/.test(pkg.scripts.build) &&
     !/\$(?:NODE_OPTIONS|\{NODE_OPTIONS\})/.test(pkg.scripts.build)
   ) {
     throw Error(
@@ -221,6 +221,7 @@ module.exports = async function optimize(argv) {
           .map((k) => [k, { type: 'string' }]),
       ),
       help: { type: 'boolean', short: 'h' },
+      'config-plugin': { type: 'boolean' },
       pure: { type: 'string', multiple: true },
       pureModule: { type: 'string', multiple: true },
     },
@@ -230,7 +231,7 @@ module.exports = async function optimize(argv) {
       'Usage: rsdoctor optimize <command> [options]',
       'Run in the project with a matching Rsdoctor optimization binding.',
       '',
-      'start (--groups names | --groupFile file) [--db index.sqlite] [--entry name] [--ready selector] [--core path] [--compiler name] [-- build command]',
+      'start (--groups names | --groupFile file) [--db index.sqlite] [--entry name] [--ready selector] [--core path] [--compiler name] [--config-plugin] [-- build command]',
       'search --session dir --sizes 10000,30000 [--from id]',
       'fork --session dir [--from id] [--minSize bytes] [--pure path | --db index.sqlite --pureModule id]',
       'show --session dir [--id id]',
@@ -243,6 +244,7 @@ module.exports = async function optimize(argv) {
     return;
   }
   if (extra.length) throw Error('Unexpected argument: ' + extra[0]);
+  if (opt['config-plugin'] && action !== 'start') throw Error('--config-plugin requires start');
   if (command.length && action !== 'start') throw Error('Only start accepts a build command after --');
   if (!['start', 'show', 'config', 'replay', 'fork', 'search', 'close', 'verify'].includes(action))
     throw Error('Expected start, show, config, replay, fork, search, close or verify');
@@ -265,8 +267,9 @@ module.exports = async function optimize(argv) {
   if (action === 'start') {
     const job = {
       project: root,
-      cmd: buildCommand(root, command),
-      core: opt.core ?? '@rspack/core',
+      cmd: buildCommand(root, command, !opt['config-plugin'] || !!opt.core),
+      configPlugin: !!opt['config-plugin'],
+      core: opt.core,
       compiler: opt.compiler,
       route: opt.route || '/',
       ready: opt.ready,
@@ -277,12 +280,21 @@ module.exports = async function optimize(argv) {
     const graph = await wait(dir, path.join(dir, 'base.json'));
     try {
       const scenario = demand(graph, opt);
+      const emitted = read(path.join(dir, 'graph.json'));
+      const baseline = assess(graph, scenario);
+      const actual = assess(emitted, scenario);
+      const files = project(emitted, scenario).files;
       const result = {
         id: 'base',
         settings,
         startupMs: Date.now() - start,
         timingsMs: graph.timingsMs,
-        graph: assess(graph, scenario),
+        graph: baseline,
+        emitted: {
+          outputPath: path.join(dir, 'dist'),
+          measurement: measurements(dir, files),
+          graphError: compare(baseline, actual),
+        },
       };
       write(path.join(dir, 'base.result.json'), result);
       write(meta, { job, scenario });

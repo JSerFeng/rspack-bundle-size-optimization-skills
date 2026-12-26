@@ -33,8 +33,7 @@ async function wait(dir, file) {
         const end = read(done);
         exitInfo = ` (status=${end.status}, signal=${end.signal})`;
         if (end.status === 0 && path.basename(file) === 'base.json') {
-          hint =
-            ' Build exited with status 0 before the Rsdoctor trial hook ran — check --compiler or whether the build command overwrote NODE_OPTIONS.';
+          hint = ' No post-emit trial ran. Check --compiler, the build plugin, NODE_OPTIONS and whether the compiler emitted assets.';
         }
       } catch {}
       throw Error(
@@ -75,7 +74,7 @@ if (require.main === module) {
       RSPACK_PAGE_JOB: process.argv[2],
       NODE_OPTIONS: [
         process.env.NODE_OPTIONS,
-        '--require=' + JSON.stringify(path.join(__dirname, 'probe.cjs')),
+        (!job.configPlugin || job.core) && '--require=' + JSON.stringify(path.join(__dirname, 'probe.cjs')),
       ]
         .filter(Boolean)
         .join(' '),

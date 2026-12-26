@@ -11,7 +11,22 @@ rsdoctor optimize --help
 
 若 shell 不保留环境变量，可将下文的 `rsdoctor` 替换为 `node "$skill/scripts/bin/rsdoctor"`。先检查构建命令及 pre/post 脚本，避免上传、发布、清理或改写业务文件。工具重定向编译输出，无法隔离其他脚本或插件的副作用。
 
-快速搜索依赖包含 [Rspack #18123](https://github.com/web-infra-dev/rspack/pull/18123) 的标准 Node binding。Skill 用已有的 `experiments.createNativePlugin` 注册独立的 `rspack:rsdoctor/optimization`，原有 `RsdoctorPlugin` 的选项和报告 hooks 保持不变。旧 binding 报 `Expected plugin installed 'rspack:rsdoctor/optimization'` 时，回到常规审计。使用生产构建，会话会自动关闭持久化缓存与增量编译，并自动挂载本 Skill 的 `BundleEvidencePlugin`（实验构建中避免重复配置它）。多编译器用 `--compiler client` 明确选中一个浏览器编译器。若使用本地或非默认 `@rspack/core`，传 `--core /abs/path/to/rspack/dist/index.js` 即可同时接管构建进程内的 CJS 与 ESM 导入。若 `package.json` 的 `build` 脚本写死了 `NODE_OPTIONS=...`（会覆盖工具注入的钩子），改在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
+快速搜索依赖包含 [Rspack #18123](https://github.com/web-infra-dev/rspack/pull/18123) 的配套 JS 包与标准 Node binding。Skill 通过 `RsdoctorPlugin.getCompilerHooks(compiler).optimizationTrial` 提交假设，沿用原有报告 hooks 和选项。会话使用生产构建，关闭持久化缓存与增量编译，并自动挂载本 Skill 的 `BundleEvidencePlugin`。避免重复配置该插件。多编译器用 `--compiler client` 选中一个浏览器编译器。
+
+优先通过临时 Rspack 配置注册普通插件。给同一次构建中的每个配置追加下列插件，保留原生产配置和插件。`skill` 是本 Skill 的绝对路径。
+
+```js
+const path = require('node:path');
+(config.plugins ??= []).push(require(path.join(skill, 'scripts/lib/rsdoctor/probe.cjs')));
+```
+
+用 `--config-plugin` 告知工具由配置注册，传入实际使用该配置的构建命令。保持临时配置可用直到验证结束。项目自带的 Rspack 已支持 hook 时，这条路径无需预加载脚本或修改编译器原型。
+
+```sh
+rsdoctor optimize start --config-plugin --entry main --groups './alpha,./beta' -- pnpm exec rspack build --config "$tempConfig"
+```
+
+构建工具无法传入临时配置时，省略 `--config-plugin`。此时 CLI 通过 `NODE_OPTIONS` 预加载脚本，在 `RspackOptionsApply.prototype.process` 处自动挂载插件。若要指定本地 Rspack，`--core /abs/path/to/rspack/dist/index.js` 在两种模式下都会额外预加载脚本，重定向构建进程的 CJS 与 ESM 导入。若构建脚本覆盖 `NODE_OPTIONS`，可在 `--` 后直接传底层构建命令并把内存参数放到外层 `NODE_OPTIONS`。失败时读返回路径下的 `build.log`，缺少接口时回到常规审计。
 
 ## 选择一种输入启动一次
 
@@ -31,7 +46,13 @@ node "$skill/scripts/query.cjs" chunks --db "$index"
 rsdoctor optimize start --db "$index" --groups "$knownGroupIds" --ready "$ready"
 ```
 
-保存响应里的 `session`。生产构建在执行常规 chunk 优化前暂停。Rsdoctor 在独立的 PluginDriver 中计算基线。十分钟无操作后原构建继续，不能再添加新实验。只使用本次任务创建的私有目录。源码、配置、依赖、插件或环境变化后重新开始，工具只检查部分本地文件的大小和修改时间。
+保存响应里的 `session`。Rsdoctor 在分包前保留一份图快照，让基线正常经过分包、拼接、代码生成和写盘。`afterEmit` 中才开始实验，此时可以直接使用基线文件。先看 `start` 的三个字段。
+
+- `emitted.outputPath` 是基线产物目录。`emitted.measurement` 按已知组对实际 JS/CSS 文件去重，给出 `files`、`raw`、`gzip` 和 `br`。这些数值取决于给定场景，未采集浏览器请求。
+- `graph` 是在独立实验图上按原配置重跑得到的分数。候选始终与同阶段基线比较。
+- `emitted.graphError` 对照实验基线和正常构建在拼接前的场景分数。若差值非零，先定位未参与重跑的插件或组映射差异，再判断是否能用于排序。
+
+构建进程在实验 hook 中等待，`done` 和索引收尾尚未执行。十分钟无操作会释放会话，不能再添加新实验。只使用本次任务创建的私有目录。源码、配置、依赖、插件或环境变化后重新开始，工具只检查部分本地文件的大小和修改时间。
 
 ## 导出当前分包配置
 
@@ -72,19 +93,19 @@ rsdoctor optimize search --session "$session" --from "$treeId" --sizes 10000,200
 rsdoctor optimize fork --session "$session" --from "$treeId" --minSize 15000
 ```
 
-`--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试阈值可复用分包前快照，切换到另一组可能需要重建。单列 `timingsMs` 的图恢复、依赖优化、建图、chunk 优化和数据提取，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
+`--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试阈值可复用分包前快照，切换到另一组可能需要重建。首次保存快照的耗时记入 `timingsMs.snapshot`。分别列出 `restore`、`treeShaking`、`buildChunkGraph`、`optimizeChunks` 和 `extract`，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
 
 独立驱动执行 EnsureChunkConditions、按配置启用的 MergeDuplicateChunks、SplitChunks 和按配置启用的 RemoveEmptyChunks。其他优化器可能改变最终图。当前只支持数值型全局 minSize 和明确的标纯假设。不能用试验图声称已经实测 concat、压缩或网络传输。
 
 ## 结束或验证
 
-没有胜出候选时运行 `rsdoctor optimize close --session "$session"`，让基线完成，返回 `bundle.index`，不启动浏览器。有候选时直接执行下列命令。
+没有胜出候选时运行 `rsdoctor optimize close --session "$session"`，释放实验图并等待 `done`，返回 `bundle.index`，不启动浏览器。有候选时直接执行下列命令。
 
 ```sh
 rsdoctor optimize verify --session "$session" --id "$candidate"
 ```
 
-工具让原构建完成，再独立构建一次入选配置。用 `graphError.before`、`graphError.after` 分别检查两张实验图与对应真实构建同阶段的计分差异。差值非零先查原因，零值也只说明这些汇总指标相同。用本 Skill 的 `query.cjs` 查询 `bundle.before.index` 和 `bundle.after.index`。两者都只含构建数据。需要 coverage 或 FCP/LCP 时按[采集说明](data-capture.md)分开实测并匹配各自的构建。
+工具复用已经写出的基线产物，关闭会话后只为入选配置独立构建一次。用 `graphError.before`、`graphError.after` 分别检查两张实验图与对应真实构建同阶段的计分差异。差值非零先查原因，零值也只说明这些汇总指标相同。用本 Skill 的 `query.cjs` 查询 `bundle.before.index` 和 `bundle.after.index`。两者都只含构建数据。需要 coverage 或 FCP/LCP 时按[采集说明](data-capture.md)分开实测并匹配各自的构建。
 
 默认在项目中解析 Playwright 并用隔离的本地 Chrome 分别加载两套产物，拦截外网。对于 `--route /chat` 这样的无扩展名页面路径，先找对应文件或目录下的 `index.html`，找不到时用产物根目录的 `index.html`，浏览器地址保留原路由。缺失的脚本、样式和接口请求不会回退到页面 HTML。
 
@@ -94,16 +115,15 @@ rsdoctor optimize verify --session "$session" --id "$candidate"
 
 ## 在自己的脚本里读图
 
-如果要自行选择候选和计分，直接从 Skill 加载 [trials.cjs](../scripts/lib/rsdoctor/trials.cjs)。下面的例子在一次生产构建里先读取基线，再尝试一个全局 `minSize`。保留应用原有配置和插件。自定义脚本与 CLI 各自管理一次实验，同一编译器只挂载一次。
+如果要自行选择候选和计分，可直接使用 Rspack 的实验 hook。Skill 的 [trials.cjs](../scripts/lib/rsdoctor/trials.cjs) 也通过这个 hook 工作。下面的例子在一次生产构建里先读取基线，再尝试一个全局 `minSize`。保留应用原有配置和插件。自定义脚本与 CLI 各自管理一次实验，同一编译器只挂载一次。
 
 ```js
-const path = require('node:path');
-const { applyTrials } = require(path.join(skill, 'scripts/lib/rsdoctor/trials.cjs'));
-
 config.incremental = false;
 (config.plugins ??= []).push((compiler) => {
   let first = true;
-  applyTrials(compiler, (compilation, timings) => {
+  const { RsdoctorPlugin } = compiler.webpack.experiments;
+  const { optimizationTrial } = RsdoctorPlugin.getCompilerHooks(compiler);
+  optimizationTrial.tapPromise('PageTrial', async (compilation, timings) => {
     const chunks = [...compilation.chunks].map((chunk) => ({
       name: chunk.name,
       modules: compilation.chunkGraph.getChunkModules(chunk).map((m) => m.identifier()),
@@ -113,9 +133,9 @@ config.incremental = false;
       first = false;
       return { minSize: 15000 };
     }
-    // 返回 undefined 后，原始构建继续。
+    // 返回 undefined 时恢复最终图，随后执行 done。
   });
 });
 ```
 
-`skill` 是 Skill 目录的绝对路径，`config` 是应用的 Rspack 配置。回调可以异步返回完整的下一轮请求。省略 `minSize` 使用原阈值，省略 `pure` 使用原副作用分析。标纯时提供模块的绝对路径数组。需要继承上一轮设置时，由脚本保留并再次传入。相同标纯列表可复用分包前的图。只在回调期间读取图，后续分析使用复制出的普通数据，不要保留 `Compilation`、`Chunk` 或 `Module` 对象。
+`config` 是应用的 Rspack 配置。第一次回调发生在基线写盘之后。回调可以异步返回完整的下一轮请求。省略 `minSize` 使用原阈值，省略 `pure` 使用原副作用分析。标纯时提供模块的绝对路径数组。需要继承上一轮设置时，由脚本保留并再次传入。相同标纯列表可复用分包前的图。只在回调期间读取图，后续分析使用复制出的普通数据，不要保留 `Compilation`、`Chunk` 或 `Module` 对象。

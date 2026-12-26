@@ -84,7 +84,8 @@ function capture(compiler, options, job) {
     throw Error('Disable the existing BundleEvidencePlugin for this build. The session installs it.');
   const { BundleEvidencePlugin } = require('../../capture-plugin.cjs');
   new BundleEvidencePlugin({ directory: path.join(job.dir, 'evidence') }).apply(compiler);
-  const graphs = new WeakMap();
+  const emittedGraphs = new WeakMap();
+  const emitted = new WeakSet();
   const trials = new WeakMap();
   if (job.replay) {
     applyTrials(compiler, (compilation, timings) => trials.get(compilation)(timings));
@@ -114,7 +115,7 @@ function capture(compiler, options, job) {
     const canShake = !!options.optimization.sideEffects;
     let request = job.replay ? { id: 'base', settings: job.settings } : null;
     const label = (m) => path.relative(options.context, m.nameForCondition() || m.identifier());
-    function snapshot() {
+    function snapshot(identifiers = false) {
       const modules = [],
         moduleIds = new Map(),
         chunkIds = new Map(),
@@ -128,7 +129,7 @@ function capture(compiler, options, job) {
           if (!moduleIds.has(id)) {
             const file = label(m);
             const data = { file, size: m.size() };
-            if (request?.id === 'base') data.identifier = id;
+            if (identifiers) data.identifier = id;
             if (m.type.startsWith('javascript') && /\.[cm]?[jt]sx?$/.test(file)) {
               const usage = mg.getUsedExports(m, runtime);
               if (Array.isArray(usage) && !usage.length && mg.getProvidedExports(m)?.length) {
@@ -195,7 +196,8 @@ function capture(compiler, options, job) {
       if (compilation.errors.length)
         throw Error('Failed graph trial: ' + compilation.errors[0].message);
       const start = performance.now();
-      const graph = collect(snapshot(), false);
+      if (!emitted.has(compilation)) throw Error('Rsdoctor trial ran before baseline emit');
+      const graph = collect(snapshot(request.id === 'base'), false);
       graph.timingsMs = { ...timings, extract: performance.now() - start };
       publish(path.join(job.dir, request.id + '.json'), graph);
       request = await next(job.dir);
@@ -206,12 +208,22 @@ function capture(compiler, options, job) {
       };
     });
     compilation.hooks.optimizeTree.tap(plugin, () => {
-      if (request) throw Error('This Rspack binding does not support Rsdoctor trials');
       final = snapshot();
     });
-    compilation.hooks.afterSeal.tap(plugin, () => {
-      graphs.set(compilation, collect(final, true));
+    // Keep the pre-concatenation module membership. Resolve asset names from
+    // the emitted host graph before Rust enters the temporary trial scope.
+    emittedGraphs.set(compilation, () => {
+      const graph = collect(final, true);
+      final = undefined;
+      return graph;
     });
+  });
+  compiler.hooks.afterEmit.tap(plugin, (compilation) => {
+    if (compilation.errors.length) return;
+    const graph = emittedGraphs.get(compilation)();
+    emittedGraphs.delete(compilation);
+    publish(path.join(job.dir, 'graph.json'), graph);
+    emitted.add(compilation);
   });
   compiler.hooks.done.tap(plugin, (stats) => {
     if (stats.hasErrors()) return;
@@ -219,9 +231,7 @@ function capture(compiler, options, job) {
       if (!matched.has(path.resolve(options.context, file)))
         throw Error('Pure override did not match a module: ' + file);
     }
-    const graph = graphs.get(stats.compilation);
-    if (!graph) throw Error('Missing graph');
-    fs.writeFileSync(path.join(job.dir, 'graph.json'), JSON.stringify(graph), { flag: 'wx' });
+    if (!emitted.has(stats.compilation)) throw Error('No assets were emitted');
   });
 }
 
@@ -281,17 +291,32 @@ function resolveProjectCore(project, coreSpec) {
   }
 }
 
+function configure(compiler, options, job) {
+  if (job.compiler == null || job.compiler === options.name) {
+    capture(compiler, options, job);
+  } else {
+    isolateCompilerOptions(options, fs.mkdtempSync(path.join(job.dir, 'other-')));
+  }
+}
+
+// An agent can register this function in a temporary configuration and use
+// --config-plugin. This path needs no compiler interception or global patch.
+module.exports = function pageExperiment(compiler) {
+  if (!process.env.RSPACK_PAGE_JOB) return;
+  const job = JSON.parse(fs.readFileSync(process.env.RSPACK_PAGE_JOB, 'utf8'));
+  if (!job.configPlugin) return;
+  compiler.hooks.afterEnvironment.tap(plugin, () => configure(compiler, compiler.options, job));
+};
+
 function attach() {
   const job = JSON.parse(fs.readFileSync(process.env.RSPACK_PAGE_JOB, 'utf8'));
+  if (job.configPlugin && !job.core) return;
   const core = resolveProjectCore(job.project, job.core);
+  if (job.configPlugin) return;
   const proto = core.RspackOptionsApply.prototype;
   const original = proto.process;
   proto.process = function (options, compiler) {
-    if (job.compiler == null || job.compiler === options.name) {
-      capture(compiler, options, job);
-    } else {
-      isolateCompilerOptions(options, fs.mkdtempSync(path.join(job.dir, 'other-')));
-    }
+    configure(compiler, options, job);
     return original.call(this, options, compiler);
   };
 }
