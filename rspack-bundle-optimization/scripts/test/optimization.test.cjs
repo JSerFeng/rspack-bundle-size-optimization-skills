@@ -5,6 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { resolvePreviewFile } = require('../lib/rsdoctor/browser.cjs');
+const { formatTrials } = require('../lib/rsdoctor/trial-output.cjs');
 const { knownGroups, project, score } = require('../lib/rsdoctor/graph.cjs');
 
 const optimizeArgs = [require.resolve('../bin/rsdoctor'), 'optimize'];
@@ -61,6 +62,35 @@ test('rsdoctor optimize exposes the packaged command and config help', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Usage: rsdoctor optimize/);
   assert.match(result.stdout, /config --session/);
+});
+
+test('trial text shows signed deltas against base and parent without repeating paths', () => {
+  const parent = 'a'.repeat(20);
+  const id = 'b'.repeat(20);
+  const row = {
+    id, from: parent, settings: { minSize: 0, pure: ['init.js'] },
+    delta: { sourceBytes: -300, duplicateBytes: -210, chunks: 2, modules: -1 },
+    vsParent: { sourceBytes: 13, duplicateBytes: 0, chunks: -1, modules: 1 },
+    roundTripMs: 123.6,
+  };
+  assert.equal(formatTrials([row], 10000), [
+    'vs base pure=1 parent=' + parent,
+    'minSize ΔsourceB ΔdupB Δchunks Δmodules vsParentSourceB vsParentDupB vsParentChunks vsParentModules roundTripMs id',
+    '0 -300 -210 +2 -1 +13 0 -1 +1 124 ' + id,
+  ].join('\n'));
+});
+
+test('trial formats are validated before opening any session', () => {
+  for (const [args, message] of [
+    [['search', '--format', 'cjs'], /text or json/],
+    [['fork', '--format', 'xml'], /text or json/],
+    [['show', '--format', 'text'], /requires config, search or fork/],
+    [['search', '--out', 'unused'], /--out requires config/],
+  ]) {
+    const result = spawnSync(process.execPath, [...optimizeArgs, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, message);
+  }
 });
 
 test('rsdoctor rejects unknown commands before opening a session', () => {

@@ -17,7 +17,7 @@ function snapshotSplitChunks(value) {
 }
 
 // Use the original callback by path. Even valid function source cannot recreate a closure.
-function renderSplitChunks(splitChunks) {
+function renderSplitChunks(splitChunks, source) {
   const quote = JSON.stringify;
   let callbacks = false;
   function render(value, keys) {
@@ -43,6 +43,9 @@ function renderSplitChunks(splitChunks) {
     return fields.length ? `{\n${fields.join(',\n')}\n${indent}}` : '{}';
   }
   const body = render(splitChunks, []);
+  const load = callbacks && source
+    ? `  const input = require(${quote(source)});\n  original = typeof input === 'function' ? input(original) : input;\n`
+    : '';
   const helper = callbacks
     ? `  function callback(keys) {
     const fn = keys.reduce((obj, key) => obj?.[key], original);
@@ -53,7 +56,7 @@ function renderSplitChunks(splitChunks) {
     : '';
   return `// Pass the original optimization.splitChunks to reuse callbacks and their closures.
 module.exports = (original) => {
-${helper}  return ${body};
+${load}${helper}  return ${body};
 };
 `;
 }

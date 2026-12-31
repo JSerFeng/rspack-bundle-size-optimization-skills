@@ -45,9 +45,21 @@ candidates and close the session when finished.
 
 ```sh
 rsdoctor optimize config --session "$session"
-rsdoctor optimize search --session "$session" --sizes 10000,20000
+rsdoctor optimize search --session "$session" --sizes 10000,20000 --format text
 rsdoctor optimize close --session "$session"
 ```
+
+To compare complete `optimization.splitChunks` replacements, run
+`rsdoctor optimize search --session "$session" --splitChunks a.cjs --splitChunks b.json --format text`
+before closing the session. Each file supplies an options object or `false`.
+Omitted fields use Rspack defaults. Use a trusted CommonJS file for callbacks
+and regular expressions. Keep the file unchanged until `verify` finishes.
+
+Use one `search` per set of tree-shaking assumptions. The text table shows
+page-level changes in pre-concatenation module bytes, duplicate bytes, chunk
+and module counts, plus the internal round-trip time and candidate ID.
+Use `rsdoctor optimize show --session "$session" --id "$candidate"` for details.
+Both `search` and `fork` still return JSON when `--format` is omitted or set to `json`.
 
 See the [command guide](rspack-bundle-optimization/references/rsdoctor.md) for
 candidate export, page verification and inspecting each trial in your own script.

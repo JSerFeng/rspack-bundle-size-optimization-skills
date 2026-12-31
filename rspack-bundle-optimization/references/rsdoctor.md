@@ -64,7 +64,7 @@ rsdoctor optimize config --session "$session" --id "$candidate" --out splitChunk
 rsdoctor optimize config --session "$session" --id "$candidate" --out splitChunks.cjs
 ```
 
-默认 JSON 提供 `id`、`compiler` 和 `splitChunks`。快照取自编译器补齐默认值后的 JS 配置，保留原有 cacheGroups、禁用项和显式的组内阈值。候选只覆盖当前接口支持的全局 `minSize`，组内缺省值由 Rspack 处理。标纯假设单独看 `show` 的 `settings.pure`。
+默认 JSON 提供 `id`、`compiler` 和 `splitChunks`。快照取自编译器补齐默认值后的 JS 配置，保留原有 cacheGroups、禁用项和显式的组内阈值。指定 `--id` 可以检查整份替代配置和当前生效的阈值。标纯假设单独看 `show` 的 `settings.pure`。
 
 JSON 用 `$type` 标记正则、函数、非有限数值和 undefined。函数源码仅用于阅读，导出文件可能含项目代码，请保留在私有目录。`--out` 只创建新文件，扩展名为 `.cjs` 时默认生成 CommonJS。也可用 `--format json` 或 `--format cjs` 指定格式，不传 `--out` 时写到标准输出。
 
@@ -75,27 +75,66 @@ const applySplitChunks = require('./splitChunks.cjs');
 config.optimization.splitChunks = applySplitChunks(config.optimization.splitChunks);
 ```
 
-## 串行搜索和复用
+## 替换完整的 splitChunks
+
+`--splitChunks` 接收文件路径。文件内容是完整的 `optimization.splitChunks` 值。传入新文件时丢弃此前的分包设置，包括未列出的业务 cache group 和父候选的全局阈值覆盖。缺省字段使用当前 Rspack 的默认值。传 `{}` 恢复 Rspack 默认分包规则，传 `false` 关闭分包。即使基线关闭了分包，也能试启用分包的候选。
+
+例如将下面的方案保存为 `shared.cjs`，其中的路径和阈值按页面重复模块调整。
+
+```js
+module.exports = {
+  chunks: 'all',
+  minSize: { javascript: 12000, css: 0 },
+  cacheGroups: {
+    default: false,
+    defaultVendors: false,
+    shared: {
+      test: /[\\/]shared[\\/]/,
+      minChunks: 2,
+      name: (_module, _chunks, key) => 'page-' + key,
+    },
+  },
+};
+```
 
 ```sh
-rsdoctor optimize search --session "$session" --sizes 10000,20000,30000
+printf 'false\n' > "$session/off.json"
+rsdoctor optimize search --session "$session" --splitChunks shared.cjs --splitChunks "$session/off.json" --format text
+rsdoctor optimize fork --session "$session" --from "$treeId" --splitChunks shared.cjs --format text
+rsdoctor optimize search --session "$session" --from "$candidate" --sizes 8000,12000 --format text
+rsdoctor optimize config --session "$session" --id "$candidate"
+```
+
+- `search` 可以重复传入 `--splitChunks`，加上 `--sizes` 时逐个配置测试每个阈值。`fork` 只接收一份配置，可用 `--minSize` 覆盖该配置的全局阈值。关闭分包的候选不能再指定阈值。表格里的 `typed` 表示按资源类型设置了阈值，`off` 表示关闭分包。
+- `--from` 保留父候选的标纯列表。省略 `--splitChunks` 时继承父候选的分包设置。要在原项目配置上局部修改，可以使用 `config --out candidate.cjs` 后编辑，或导出同步函数 `module.exports = base => ({ ...base, chunks: 'all' })`。函数收到原始基线配置的副本。
+- 纯数据可用 `.json`，也可直接传 `config` 导出的 JSON。JSON 里的函数仅在原基线的同一位置存在相同源码时复用，不执行函数字符串。新回调用可信的 `.cjs`，在编译进程里执行。导出的 CJS 若依赖候选文件里的回调，会引用原文件以保留闭包。
+- 保留候选文件直到 `verify` 结束。改动文件后重新提交会得到新 ID。缓存校验候选文件本身，依赖文件和环境变化需要重新启动会话。避免在配置中依赖随机值或有状态的回调。
+
+## 批量搜索和复用
+
+同一组 Tree Shaking 假设下，一次传入多个 `minSize`。Agent 优先使用 `--format text`，每个阈值占一行。工具按传入顺序串行计算，复用分包前的图。只在需要解释收益、排查退化或查看分阶段计时时展开候选。
+
+```sh
+rsdoctor optimize search --session "$session" --sizes 10000,20000,30000 --format text
 rsdoctor optimize show --session "$session" --id "$candidate"
 rsdoctor optimize replay --session "$session" --id "$candidate" --entry main --groups './alpha'
 ```
 
-`search` 返回每个候选的 ID、配置、耗时、相对基线的 `delta` 和相对父配置的 `vsParent`，差值均为候选减对照。基线 ID 是 `base`。`show` 查看具体模块和重复来源。`replay` 只在保存的图上换场景计分，也可传 `--db "$index" --groups "$otherGroupIds"`。不访问页面、不生成逐候选的产物或索引。
+表头中的 `pure` 是当前假定无副作用的文件数。`minSize` 单位为字节。`ΔsourceB`、`ΔdupB`、`Δchunks` 和 `Δmodules` 分别表示当前场景的模块总字节、重复字节、chunk 数和去重模块数相对基线的增量。差值为候选减对照，负值表示减少。传入非基线 `--from` 时，`vsParent` 各列给出相对该父候选的增量。`roundTripMs` 是内部请求往返毫秒数，命中缓存显示 `cached`。末列 `id` 可直接传给 `--from` 或 `--id`。
+
+`search` 和 `fork` 省略 `--format` 或传 `--format json` 时保留原有 JSON 输出。文本模式保留完整的本地实验记录。`show` 查看具体模块和重复来源。`replay` 只在保存的图上换场景计分，也可传 `--db "$index" --groups "$otherGroupIds"`。不访问页面、不生成逐候选的产物或索引。
 
 用 `module`、`refs`、`chain` 和 `source` 逐层检查导入者与初始化逻辑。下方的 `treeId` 是第一条命令返回的 ID。模块 ID 必须唯一匹配同一资源和 identifier。没有索引时可用 `--pure src/panel.js` 指定相对 compiler context 的精确路径。它只是假设实验，显式包元数据或规则可能使真实结果不同。
 
 ```sh
-rsdoctor optimize fork --session "$session" --db "$index" --pureModule "$moduleId"
-rsdoctor optimize search --session "$session" --from "$treeId" --sizes 10000,20000
-rsdoctor optimize fork --session "$session" --from "$treeId" --minSize 15000
+rsdoctor optimize fork --session "$session" --db "$index" --pureModule "$moduleId" --format text
+rsdoctor optimize search --session "$session" --from "$treeId" --sizes 10000,20000 --format text
+rsdoctor optimize fork --session "$session" --from "$treeId" --minSize 15000 --format text
 ```
 
-`--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试阈值可复用分包前快照，切换到另一组可能需要重建。首次保存快照的耗时记入 `timingsMs.snapshot`。分别列出 `restore`、`treeShaking`、`buildChunkGraph`、`optimizeChunks` 和 `extract`，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
+`--from` 继承父配置，纯模块列表累加。回到未标纯的配置从 `base` 开始。完全相同的配置返回已保存结果，`reused` 为真时耗时属于首次计算。按同一组纯模块连续试不同分包方案可复用分包前快照，切换到另一组可能需要重建。首次保存快照的耗时记入 `timingsMs.snapshot`。分别列出 `restore`、`treeShaking`、`buildChunkGraph`、`optimizeChunks` 和 `extract`，再列 `roundTripMs`。初次建图已在进入实验前完成，零值表示本轮未重跑。
 
-独立驱动执行 EnsureChunkConditions、按配置启用的 MergeDuplicateChunks、SplitChunks 和按配置启用的 RemoveEmptyChunks。其他优化器可能改变最终图。当前只支持数值型全局 minSize 和明确的标纯假设。不能用试验图声称已经实测 concat、压缩或网络传输。
+独立驱动执行 EnsureChunkConditions、按配置启用的 MergeDuplicateChunks、SplitChunks 和按配置启用的 RemoveEmptyChunks。其他优化器可能改变最终图。分包采用与项目配套的 Rspack 所支持的 `splitChunks` 选项。Tree Shaking 仍只支持明确的标纯假设。不能用试验图声称已经实测 concat、压缩或网络传输。
 
 ## 结束或验证
 
@@ -115,7 +154,7 @@ rsdoctor optimize verify --session "$session" --id "$candidate"
 
 ## 在自己的脚本里读图
 
-如果要自行选择候选和计分，可直接使用 Rspack 的实验 hook。Skill 的 [trials.cjs](../scripts/lib/rsdoctor/trials.cjs) 也通过这个 hook 工作。下面的例子在一次生产构建里先读取基线，再尝试一个全局 `minSize`。保留应用原有配置和插件。自定义脚本与 CLI 各自管理一次实验，同一编译器只挂载一次。
+如果要自行选择候选和计分，可直接使用 Rspack 的实验 hook。Skill 的 [trials.cjs](../scripts/lib/rsdoctor/trials.cjs) 也通过这个 hook 工作。下面的例子在一次生产构建里先读取基线，再尝试一份独立分包配置。保留应用原有配置和插件。自定义脚本与 CLI 各自管理一次实验，同一编译器只挂载一次。
 
 ```js
 config.incremental = false;
@@ -131,11 +170,11 @@ config.incremental = false;
     console.log({ timings, chunks });
     if (first) {
       first = false;
-      return { minSize: 15000 };
+      return { splitChunks: { chunks: 'all', minSize: 15000, maxInitialRequests: 12 } };
     }
     // 返回 undefined 时恢复最终图，随后执行 done。
   });
 });
 ```
 
-`config` 是应用的 Rspack 配置。第一次回调发生在基线写盘之后。回调可以异步返回完整的下一轮请求。省略 `minSize` 使用原阈值，省略 `pure` 使用原副作用分析。标纯时提供模块的绝对路径数组。需要继承上一轮设置时，由脚本保留并再次传入。相同标纯列表可复用分包前的图。只在回调期间读取图，后续分析使用复制出的普通数据，不要保留 `Compilation`、`Chunk` 或 `Module` 对象。
+`config` 是应用的 Rspack 配置。第一次回调发生在基线写盘之后。回调可以异步返回完整的下一轮请求。返回 `{ splitChunks: options }` 整份替换，`{ splitChunks: false }` 关闭，`{}` 复用项目基线。快捷写法 `{ minSize: 15000 }` 仅修改基线全局阈值。直接使用 hook 时，这两个字段互斥。省略 `pure` 使用原副作用分析。标纯时提供模块的绝对路径数组。需要继承上一轮设置时，由脚本保留并再次传入。相同标纯列表可复用分包前的图。只在回调期间读取图，后续分析使用复制出的普通数据，不要保留 `Compilation`、`Chunk` 或 `Module` 对象。

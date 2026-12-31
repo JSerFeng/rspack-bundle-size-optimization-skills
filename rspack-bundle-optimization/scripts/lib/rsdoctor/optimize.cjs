@@ -6,6 +6,8 @@ const { spawn } = require('node:child_process');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
 const { digest, uniq, knownGroups, infer, project, score, assetPath } = require('./graph.cjs');
+const { formatTrials } = require('./trial-output.cjs');
+const { reference, checkReference } = require('./replacement.cjs');
 const { renderSplitChunks } = require('./split-config.cjs');
 const { publish, wait } = require('./channel.cjs');
 const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
@@ -14,7 +16,8 @@ const write = (f, data) =>
 const print = (o) => console.log(JSON.stringify(o, null, 2));
 
 function exportConfig(dir, candidate, opt) {
-  const snapshot = path.join(dir, 'splitChunks.json');
+  const ref = candidate.settings.splitChunks;
+  const snapshot = path.join(dir, ref ? candidate.id + '.splitChunks.json' : 'splitChunks.json');
   if (!fs.existsSync(snapshot))
     throw Error('No splitChunks snapshot. Start a new session with the updated skill.');
   const { compiler, splitChunks } = read(snapshot);
@@ -22,9 +25,10 @@ function exportConfig(dir, candidate, opt) {
   if (candidate.settings.minSize !== undefined) splitChunks.minSize = candidate.settings.minSize;
   const format = opt.format ?? (opt.out?.endsWith('.cjs') ? 'cjs' : 'json');
   if (!['json', 'cjs'].includes(format)) throw Error('Expected --format json or cjs');
+  if (format === 'cjs') checkReference(ref);
   const id = candidate.id;
   const content = format === 'cjs'
-    ? renderSplitChunks(splitChunks)
+    ? renderSplitChunks(splitChunks, ref?.file.endsWith('.cjs') ? ref.file : undefined)
     : JSON.stringify({ id, compiler, splitChunks }, null, 2) + '\n';
   if (opt.out === undefined) return process.stdout.write(content);
   const out = path.resolve(opt.out);
@@ -222,6 +226,7 @@ module.exports = async function optimize(argv) {
       ),
       help: { type: 'boolean', short: 'h' },
       'config-plugin': { type: 'boolean' },
+      splitChunks: { type: 'string', multiple: true },
       pure: { type: 'string', multiple: true },
       pureModule: { type: 'string', multiple: true },
     },
@@ -232,8 +237,10 @@ module.exports = async function optimize(argv) {
       'Run in the project with a matching Rsdoctor optimization binding.',
       '',
       'start (--groups names | --groupFile file) [--db index.sqlite] [--entry name] [--ready selector] [--core path] [--compiler name] [--config-plugin] [-- build command]',
-      'search --session dir --sizes 10000,30000 [--from id]',
-      'fork --session dir [--from id] [--minSize bytes] [--pure path | --db index.sqlite --pureModule id]',
+      'search --session dir [--splitChunks file.cjs|file.json ...] [--sizes 10000,30000] [--from id] [--format text|json]',
+      'fork --session dir [--from id] [--splitChunks file.cjs|file.json] [--minSize bytes] [--pure path | --db index.sqlite --pureModule id] [--format text|json]',
+      '  Each --splitChunks file replaces the entire option (object or false). Repeat for search.',
+      '  Use text for a batch summary or json (default) for scripts. Use show --id for details.',
       'show --session dir [--id id]',
       'config --session dir [--id id] [--format json|cjs] [--out file] (default: base)',
       'replay --session dir --id id (--groups names | --groupFile file) [--db index.sqlite]',
@@ -248,10 +255,19 @@ module.exports = async function optimize(argv) {
   if (command.length && action !== 'start') throw Error('Only start accepts a build command after --');
   if (!['start', 'show', 'config', 'replay', 'fork', 'search', 'close', 'verify'].includes(action))
     throw Error('Expected start, show, config, replay, fork, search, close or verify');
-  if (action !== 'config' && (opt.out !== undefined || opt.format !== undefined))
-    throw Error('--out and --format require config');
+  if (action !== 'config' && opt.out !== undefined) throw Error('--out requires config');
+  if (action !== 'config' && opt.format !== undefined) {
+    if (!['search', 'fork'].includes(action)) throw Error('--format requires config, search or fork');
+    if (!['text', 'json'].includes(opt.format)) throw Error('Expected --format text or json');
+  }
   if (action !== 'verify' && (opt.requests || opt.cdp || opt.url || opt.baseRequests))
     throw Error('Page capture is only available during verify');
+  if (opt.splitChunks && !['search', 'fork'].includes(action))
+    throw Error('--splitChunks requires search or fork');
+  if (action === 'fork' && opt.splitChunks?.length > 1)
+    throw Error('Use search to compare multiple splitChunks files');
+  if (action === 'search' && opt.minSize !== undefined) throw Error('Use --sizes with search');
+  if (action === 'fork' && opt.sizes !== undefined) throw Error('Use --minSize with fork');
   if (opt.pureModule && (!opt.db || !['search', 'fork'].includes(action)))
     throw Error('--pureModule needs a fork or search with --db');
   if (action === 'start' && !opt.groups && !opt.groupFile)
@@ -343,6 +359,7 @@ module.exports = async function optimize(argv) {
       if (candidate.id === 'base') throw Error('Select a finalist with --id');
       if (Boolean(opt.baseRequests) !== Boolean(opt.requests || opt.cdp))
         throw Error('Supply both baseline and finalist captures or use local previews');
+      checkReference(candidate.settings.splitChunks);
       const base = await close(dir);
       const run = fs.mkdtempSync(path.join(session, 'verify-'));
       const output = path.join(run, 'run');
@@ -394,20 +411,28 @@ module.exports = async function optimize(argv) {
       ? pureFiles(graph, path.resolve(opt.db), opt.pureModule)
       : [];
     const knownFiles = new Set(graph.modules.map((m) => m.file));
-    async function fork(minSize) {
+    const replacements = opt.splitChunks ? uniq(opt.splitChunks).map(reference) : [undefined];
+    async function fork(minSize, replacement) {
       const pure = uniq([...parent.settings.pure, ...(opt.pure || []), ...requestedFiles]).sort();
       for (const file of pure) {
         if (path.isAbsolute(file) || !knownFiles.has(file) || !/\.[cm]?[jt]sx?$/.test(file))
           throw Error('Expected an exact JS/TS module path from the baseline graph');
       }
       const settings = { ...parent.settings, pure };
+      if (replacement) {
+        settings.splitChunks = replacement;
+        delete settings.minSize;
+      }
+      checkReference(settings.splitChunks);
       if (minSize !== undefined) settings.minSize = number(minSize);
-      if (settings.minSize === graph.minSize) delete settings.minSize;
-      if (settings.minSize !== undefined && !graph.canSplit)
-        throw Error('Numeric minSize and untyped size overrides required');
+      if (!settings.splitChunks) {
+        if (settings.minSize === graph.minSize) delete settings.minSize;
+        if (settings.minSize !== undefined && !graph.canSplit) throw Error('splitChunks is disabled');
+      }
       if (pure.length && !graph.canShake) throw Error('Side effects optimization disabled');
       const id =
-        !pure.length && settings.minSize === undefined ? 'base' : digest(settings).slice(0, 20);
+        !pure.length && !settings.splitChunks && settings.minSize === undefined
+          ? 'base' : digest(settings).slice(0, 20);
       const file = path.join(dir, id + '.result.json');
       const response = path.join(dir, id + '.json');
       const reused = fs.existsSync(response);
@@ -419,11 +444,16 @@ module.exports = async function optimize(argv) {
           publish(path.join(dir, 'request.json'), { id, settings });
         }
         const trial = await wait(dir, response);
+        if (trial.trialError) {
+          fs.unlinkSync(response);
+          throw Error(trial.trialError);
+        }
         const metrics = assess(trial, scenario);
         write(file, {
           id,
           from: parent.id,
           settings,
+          ...(settings.splitChunks && { effectiveMinSize: trial.canSplit ? trial.minSize ?? 'typed' : 'off' }),
           timingsMs: trial.timingsMs,
           roundTripMs: performance.now() - start,
           graph: metrics,
@@ -433,18 +463,29 @@ module.exports = async function optimize(argv) {
       const result = lookup(id);
       return { ...result, from: parent.id, reused, vsParent: compare(parent.graph, result.graph) };
     }
-    if (action === 'fork') return print(await fork(opt.minSize));
+    if (action === 'fork') {
+      const result = await fork(opt.minSize, replacements[0]);
+      if (opt.format !== 'text') return print(result);
+      // The baseline itself has no stored delta.
+      result.delta ??= compare(baseline.graph, result.graph);
+      return console.log(formatTrials([result], graph.minSize));
+    }
     const min = parent.settings.minSize ?? graph.minSize;
-    if (!opt.sizes && typeof min !== 'number') throw Error('Expected numeric minSize');
+    const sizes = opt.sizes !== undefined ? uniq(opt.sizes.split(',').map(number))
+      : opt.splitChunks ? [undefined]
+      : typeof min === 'number' && !parent.settings.splitChunks
+        ? uniq([Math.round(min * 0.5), Math.round(min * 2)]) : [];
+    if (!sizes.length) throw Error('Provide --sizes or --splitChunks for this candidate');
     const results = [];
-    for (const size of uniq(
-      opt.sizes ? opt.sizes.split(',').map(number) : [Math.round(min * 0.5), Math.round(min * 2)],
-    )) {
-      // Keep the batch small. Full attribution is available with show --id.
-      const { graph: metrics, ...row } = await fork(size);
-      results.push({ ...row, delta: compare(baseline.graph, metrics) });
+    for (const replacement of replacements) {
+      for (const size of sizes) {
+        // Keep the batch small. Full attribution is available with show --id.
+        const { graph: metrics, ...row } = await fork(size, replacement);
+        results.push({ ...row, delta: compare(baseline.graph, metrics) });
+      }
     }
     guardInputs(dir);
+    if (opt.format === 'text') return console.log(formatTrials(results, graph.minSize));
     print(results);
   } finally {
     releaseLock();

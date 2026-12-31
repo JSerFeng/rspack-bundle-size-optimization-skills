@@ -156,13 +156,14 @@ test('accessing the hook alone does not enable trials and suppressed emit skips 
   assert.equal(fs.existsSync(skipped.output.path), false);
 });
 
-test('start exposes measured files while fork is still available', { skip: !core }, (t) => {
+function startSession(t, splitChunks) {
   const { execFileSync } = require('node:child_process');
   const { context } = fixture(t);
   const cli = require.resolve('../bin/rsdoctor');
-  const run = (...args) => JSON.parse(execFileSync(process.execPath, [cli, 'optimize', ...args], {
+  const output = (...args) => execFileSync(process.execPath, [cli, 'optimize', ...args], {
     cwd: context, encoding: 'utf8', timeout: 45000,
-  }));
+  });
+  const run = (...args) => JSON.parse(output(...args));
   fs.writeFileSync(path.join(context, 'package.json'), '{}');
   fs.writeFileSync(path.join(context, 'build.cjs'), `
     const {rspack, RspackOptionsApply} = require(${JSON.stringify(core)});
@@ -171,7 +172,7 @@ test('start exposes measured files while fork is still available', { skip: !core
     if (RspackOptionsApply.prototype.process !== original) throw Error('Unexpected prototype patch');
     rspack({
       mode: 'production', entry: './index.js', devtool: false, plugins: [plugin],
-      optimization: {splitChunks: { chunks: 'all', minSize: 30000 }},
+      optimization: { splitChunks: ${splitChunks} },
     }, (error, stats) => {
       if (error) throw error;
       if (stats.hasErrors()) throw Error(stats.toString({ all: false, errors: true }));
@@ -181,6 +182,11 @@ test('start exposes measured files while fork is still available', { skip: !core
     '--', process.execPath, 'build.cjs');
   const { session, emitted } = start;
   t.after(() => fs.rmSync(session, { recursive: true, force: true }));
+  return { context, output, run, session, emitted };
+}
+
+test('start exposes measured files while fork is still available', { skip: !core }, (t) => {
+  const { output, run, session, emitted } = startSession(t, "{ chunks: 'all', minSize: 30000 }");
   let files;
   try {
     assert.equal(fs.existsSync(path.join(session, 'base/exit.json')), false);
@@ -192,9 +198,100 @@ test('start exposes measured files while fork is still available', { skip: !core
     const trial = run('fork', '--session', session, '--minSize', '1');
     assert.equal(trial.timingsMs.buildChunkGraph, 0);
     assert.equal(trial.reused, false);
+    const search = ['search', '--session', session, '--sizes', '1,0,30000,1'];
+    const lines = output(...search, '--format', 'text').trim().split('\n');
+    assert.equal(lines.length, 5);
+    assert.equal(lines[0], 'vs base pure=0');
+    assert.equal(lines[1], 'minSize ΔsourceB ΔdupB Δchunks Δmodules roundTripMs id');
+    assert.ok(lines[2].endsWith(' cached ' + trial.id));
+    assert.match(lines[3], /^0 .* \d+ [a-f0-9]{20}$/);
+    assert.equal(lines[4], '30000 0 0 0 0 cached base');
+    const id = lines[3].split(' ').at(-1);
+    const detail = run('show', '--session', session, '--id', id);
+    assert.equal(detail.settings.minSize, 0);
+    assert.ok(detail.graph && detail.timingsMs);
+    assert.deepEqual(run(...search), run(...search, '--format', 'json'));
+    const base = output('fork', '--session', session, '--format', 'text');
+    assert.equal(base.trim().split('\n').at(-1), lines[4]);
     assert.deepEqual(outputSnapshot(emitted.outputPath), files);
   } finally {
     run('close', '--session', session);
   }
   assert.deepEqual(outputSnapshot(emitted.outputPath), files);
+});
+
+test('complete replacements work from a disabled baseline through search and verify', { skip: !core }, (t) => {
+  const { context, output, run, session, emitted } = startSession(t, 'false');
+  const write = (name, text) => fs.writeFileSync(path.join(context, name), text);
+  const target = ['--session', session];
+  try {
+    write('shared.cjs', `
+      const suffix = 'shared.js';
+      module.exports = {
+        chunks: (chunk) => !chunk.canBeInitial(),
+        minSize: { javascript: 0 },
+        cacheGroups: {
+          default: false, defaultVendors: false,
+          custom: {
+            test: (mod) => mod.nameForCondition()?.endsWith(suffix) ?? false,
+            name: (_module, _chunks, key) => 'trial-' + key,
+            enforce: true, minChunks: 2
+          }
+        }
+      };
+    `);
+    write('off.json', 'false');
+    const search = ['search', ...target, '--splitChunks', 'shared.cjs', '--splitChunks', 'off.json'];
+    const [shared, off] = run(...search);
+    assert.ok(shared.delta.duplicateBytes < 0);
+    assert.equal(shared.timingsMs.buildChunkGraph, 0);
+    assert.equal(off.delta.duplicateBytes, 0);
+    assert.equal(run('config', ...target, '--id', off.id).splitChunks, false);
+    assert.equal(run('config', ...target).splitChunks, false);
+    const text = output(...search, '--format', 'text');
+    assert.match(text, /shared\.cjs" typed .*cached/);
+    assert.match(text, /off\.json" off .*cached/);
+    const config = run('config', ...target, '--id', shared.id).splitChunks;
+    assert.deepEqual(config.minSize, { javascript: 0 });
+    assert.equal(config.cacheGroups.custom.test.$type, 'Function');
+    run('config', ...target, '--id', shared.id, '--out', 'copy.cjs');
+    const copy = run('fork', ...target, '--splitChunks', 'copy.cjs');
+    assert.deepEqual(copy.delta, shared.delta);
+    write('defaults.json', '{}');
+    const matrix = run('search', ...target, '--splitChunks', 'shared.cjs', '--splitChunks',
+      'defaults.json', '--sizes', '0,30000');
+    assert.equal(new Set(matrix.map((row) => row.id)).size, 4);
+    assert.deepEqual(matrix.map(({ settings }) => [path.basename(settings.splitChunks.file), settings.minSize]),
+      [['shared.cjs', 0], ['shared.cjs', 30000], ['defaults.json', 0], ['defaults.json', 30000]]);
+    assert.ok(matrix[2].delta.duplicateBytes < 0);
+    assert.equal(matrix[3].delta.duplicateBytes, 0);
+    const defaults = run('config', ...target, '--id', matrix[2].id, '--out', 'defaults-copy.json');
+    const again = run('fork', ...target, '--splitChunks', defaults.out);
+    assert.deepEqual(again.delta, matrix[2].delta);
+    const nested = run('fork', ...target, '--from', shared.id, '--minSize', '1', '--pure', 'init.js');
+    assert.deepEqual(nested.settings.pure, ['init.js']);
+    assert.equal(run('config', ...target, '--id', nested.id).splitChunks.minSize, 1);
+    const next = run('fork', ...target, '--from', nested.id, '--splitChunks', 'off.json');
+    assert.equal(next.settings.minSize, undefined);
+    assert.deepEqual(next.settings.pure, ['init.js']);
+    assert.equal(next.timingsMs.treeShaking, 0);
+    assert.equal(next.timingsMs.buildChunkGraph, 0);
+    write('off.json', '{}');
+    assert.throws(() => run('verify', ...target, '--id', off.id), /file changed/);
+    assert.notEqual(run('fork', ...target, '--splitChunks', 'off.json').id, off.id);
+    write('bad.json', '{"chunks":"typo"}');
+    assert.throws(() => run('fork', ...target, '--splitChunks', 'bad.json'), /Invalid splitChunks/);
+    const baseFiles = fs.readdirSync(emitted.outputPath).map((name) => '/' + name);
+    write('base.json', JSON.stringify(baseFiles));
+    write('requests.json', JSON.stringify([...baseFiles, '/trial-custom.js']));
+    const result = run('verify', ...target, '--id', shared.id, '--requests', 'requests.json',
+      '--baseRequests', 'base.json');
+    assert.deepEqual(result.before.missingFromPage, []);
+    assert.deepEqual(result.after.missingFromPage, []);
+    assert.ok(Object.values(result.graphError.after).every((n) => n === 0));
+    assert.ok(fs.existsSync(path.join(result.dir, 'run/dist/trial-custom.js')));
+    assert.equal(fs.existsSync(path.join(emitted.outputPath, 'trial-custom.js')), false);
+  } finally {
+    run('close', ...target);
+  }
 });

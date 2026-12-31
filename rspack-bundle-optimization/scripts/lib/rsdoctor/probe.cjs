@@ -6,6 +6,7 @@ const { pathToFileURL } = require('node:url');
 const { web, uniq } = require('./graph.cjs');
 const { publish, next } = require('./channel.cjs');
 const { applyTrials } = require('./trials.cjs');
+const { replacement } = require('./replacement.cjs');
 const { snapshotSplitChunks } = require('./split-config.cjs');
 const plugin = 'RspackPageExperiment';
 
@@ -62,7 +63,9 @@ function capture(compiler, options, job) {
   const { minSize, pure } = job.settings;
   const matched = new Set();
   if (options.mode !== 'production') throw Error('Only production builds are comparable');
-  if (minSize != null) {
+  if (job.settings.splitChunks) {
+    options.optimization.splitChunks = replacement(compiler, job.settings);
+  } else if (minSize != null) {
     if (!options.optimization.splitChunks) throw Error('splitChunks is disabled');
     options.optimization.splitChunks.minSize = minSize;
   }
@@ -101,16 +104,7 @@ function capture(compiler, options, job) {
         splitChunks: snapshotSplitChunks(split),
       });
     }
-    const typed = [
-      split?.minSize,
-      split?.minRemainingSize,
-      split?.fallbackCacheGroup?.minSize,
-      ...Object.values(split?.cacheGroups || {}).flatMap((g) => [
-        g?.minSize,
-        g?.minRemainingSize,
-      ]),
-    ].some((v) => v != null && typeof v !== 'number');
-    const canSplit = !!split && !typed && typeof split.minSize === 'number';
+    const canSplit = !!split;
     const baseMinSize = typeof split?.minSize === 'number' ? split.minSize : null;
     const canShake = !!options.optimization.sideEffects;
     let request = job.replay ? { id: 'base', settings: job.settings } : null;
@@ -192,6 +186,7 @@ function capture(compiler, options, job) {
       };
     }
     let final;
+    let replacementOptions;
     trials.set(compilation, async (timings) => {
       if (compilation.errors.length)
         throw Error('Failed graph trial: ' + compilation.errors[0].message);
@@ -199,13 +194,29 @@ function capture(compiler, options, job) {
       if (!emitted.has(compilation)) throw Error('Rsdoctor trial ran before baseline emit');
       const graph = collect(snapshot(request.id === 'base'), false);
       graph.timingsMs = { ...timings, extract: performance.now() - start };
+      if (request.settings.splitChunks) {
+        graph.canSplit = !!replacementOptions;
+        graph.minSize = typeof replacementOptions?.minSize === 'number' ? replacementOptions.minSize : null;
+        publish(path.join(job.dir, request.id + '.splitChunks.json'), {
+          compiler: graph.compiler, splitChunks: snapshotSplitChunks(replacementOptions),
+        });
+        replacementOptions = undefined;
+      } else if (request.settings.minSize !== undefined) {
+        graph.minSize = request.settings.minSize;
+      }
       publish(path.join(job.dir, request.id + '.json'), graph);
-      request = await next(job.dir);
-      if (!request) return undefined;
-      return {
-        minSize: request.settings.minSize,
-        pure: request.settings.pure.map((file) => path.resolve(options.context, file)),
-      };
+      while ((request = await next(job.dir))) {
+        const { settings } = request;
+        const pure = settings.pure.map((file) => path.resolve(options.context, file));
+        if (!settings.splitChunks) return { minSize: settings.minSize, pure };
+        try {
+          replacementOptions = replacement(compiler, settings);
+          return { splitChunks: replacementOptions, pure };
+        } catch (err) {
+          // A bad input file should not terminate the other experiments.
+          publish(path.join(job.dir, request.id + '.json'), { trialError: String(err) });
+        }
+      }
     });
     compilation.hooks.optimizeTree.tap(plugin, () => {
       final = snapshot();
